@@ -1,5 +1,7 @@
 """Idle sleep: the engine sleeps between requests (its VRAM released, its process kept) and the next request wakes it."""
 import json
+import queue
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -7,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from serve.engine.errors import WakeBlocked
+from serve.engine.errors import EngineDied, WakeBlocked
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
@@ -164,6 +166,130 @@ class IdleSleep(unittest.TestCase):
     def test_unsupported_without_the_driver(self):
         with mock.patch.object(self.engine, "can_sleep", return_value=False):
             self.assertEqual(self.svc.sleep(), "unsupported")
+
+
+class DriverCheckpointFailures(unittest.TestCase):
+    def setUp(self):
+        self.engine = ProcessEngine("unused", [], lazy=True)
+        self.proc = mock.Mock()
+        self.proc.pid = 4242
+        self.proc.poll.return_value = None
+        self.engine.proc = self.proc
+        self.engine.wlock = threading.Lock()
+        self.engine.ended = False
+        self.engine.unloaded = False
+        self.engine.lines = queue.Queue()
+        self.engine.lines.put("VRAM expert_slots=0")
+        self.engine.lines.put("VRAM expert_slots=1")
+        self.driver = mock.Mock()
+        for name in ("Lock", "Checkpoint", "Restore", "Unlock"):
+            getattr(self.driver, "cuCheckpointProcess" + name).return_value = 0
+        driver_patch = mock.patch("serve.engine.suspend._driver", return_value=self.driver)
+        vram_patch = mock.patch("serve.engine.process.vram.process_by_gpu", return_value={0: 100})
+        driver_patch.start()
+        vram_patch.start()
+        self.addCleanup(driver_patch.stop)
+        self.addCleanup(vram_patch.stop)
+
+    def commands(self):
+        return [call.args[0] for call in self.proc.stdin.write.call_args_list]
+
+    def test_lock_failure_refuses_sleep_and_returns_to_service(self):
+        self.driver.cuCheckpointProcessLock.return_value = 11
+        with self.assertRaisesRegex(ValueError, "11"):
+            self.engine.sleep()
+        self.assertTrue(self.engine.alive())
+        self.assertFalse(self.engine.asleep)
+        self.assertEqual(self.commands(), ["SLEEP\n", "WAKE\n"])
+        self.driver.cuCheckpointProcessCheckpoint.assert_not_called()
+
+    def test_checkpoint_failure_with_successful_unlock_returns_to_service(self):
+        self.driver.cuCheckpointProcessCheckpoint.return_value = 12
+        with self.assertRaisesRegex(ValueError, "12"):
+            self.engine.sleep()
+        self.assertTrue(self.engine.alive())
+        self.assertFalse(self.engine.asleep)
+        self.assertEqual(self.commands(), ["SLEEP\n", "WAKE\n"])
+        self.driver.cuCheckpointProcessUnlock.assert_called_once()
+
+    def assert_failed_sleep_rollback_ends_engine(self, ram_check=None):
+        self.engine.lines.get_nowait()
+        self.engine.lines.get_nowait()
+        self.engine.lines.put("VRAM expert_slots=0")
+        self.engine.lines.put("ERR wake failed")
+        with self.assertRaises(EngineDied):
+            self.engine.sleep(ram_check=ram_check)
+        self.assertEqual(self.commands(), ["SLEEP\n", "WAKE\n"])
+        self.proc.kill.assert_called()
+        self.assertFalse(self.engine.alive())
+
+    def test_ram_refusal_with_failed_rollback_ends_engine(self):
+        self.assert_failed_sleep_rollback_ends_engine(ram_check=lambda: "not enough RAM")
+        self.driver.cuCheckpointProcessLock.assert_not_called()
+
+    def test_checkpoint_refusal_with_failed_rollback_ends_engine(self):
+        self.driver.cuCheckpointProcessCheckpoint.return_value = 12
+        self.assert_failed_sleep_rollback_ends_engine()
+        self.driver.cuCheckpointProcessUnlock.assert_called_once()
+
+    def assert_unsafe_engine_cannot_wake(self):
+        self.assertFalse(self.engine.alive())
+        self.proc.kill.assert_called()
+        self.assertNotIn("WAKE\n", self.commands())
+        with self.assertRaises(EngineDied):
+            self.engine.wake()
+        self.assertNotIn("WAKE\n", self.commands())
+        tok = ByteTokenizer()
+        svc = Service(self.engine, tok, ChatTemplate.from_file(Path(__file__).resolve().parents[1] / "chat_template.jinja"))
+        self.assertEqual(svc.sleep(), "not loaded")
+
+    def test_checkpoint_and_unlock_failure_cannot_return_to_service(self):
+        self.driver.cuCheckpointProcessCheckpoint.return_value = 12
+        self.driver.cuCheckpointProcessUnlock.return_value = 13
+        with self.assertRaises(EngineDied):
+            self.engine.sleep()
+        self.assert_unsafe_engine_cannot_wake()
+
+    def test_restore_failure_cannot_wake_or_return_to_service(self):
+        self.engine.sleep()
+        self.driver.cuCheckpointProcessRestore.return_value = 14
+        with self.assertRaises(EngineDied):
+            self.engine.wake()
+        self.assert_unsafe_engine_cannot_wake()
+
+    def test_restore_unlock_failure_cannot_wake_or_return_to_service(self):
+        self.engine.sleep()
+        self.driver.cuCheckpointProcessUnlock.return_value = 15
+        with self.assertRaises(EngineDied):
+            self.engine.wake()
+        self.assert_unsafe_engine_cannot_wake()
+
+    def test_close_restores_and_wakes_before_quit(self):
+        self.engine.sleep()
+        calls = mock.Mock()
+        calls.attach_mock(self.driver.cuCheckpointProcessRestore, "restore")
+        calls.attach_mock(self.driver.cuCheckpointProcessUnlock, "unlock")
+        calls.attach_mock(self.proc.stdin.write, "write")
+        self.engine.close()
+        self.assertEqual(calls.mock_calls, [
+            mock.call.restore(4242, None),
+            mock.call.unlock(4242, None),
+            mock.call.write("WAKE\n"),
+            mock.call.write("QUIT\n"),
+        ])
+        self.proc.kill.assert_not_called()
+
+    def test_close_kills_when_wake_fails_without_sending_quit(self):
+        self.engine.lines.get_nowait()
+        self.engine.lines.get_nowait()
+        self.engine.lines.put("VRAM expert_slots=0")
+        self.engine.lines.put("ERR wake failed")
+        self.engine.sleep()
+        self.proc.kill.side_effect = lambda: setattr(self.proc.poll, "return_value", -9)
+        self.engine.close()
+        self.proc.kill.assert_called_once()
+        self.assertEqual(self.commands(), ["SLEEP\n", "WAKE\n"])
+        self.assertFalse(self.engine.alive())
 
 
 if __name__ == "__main__":

@@ -311,6 +311,7 @@ class ProcessEngine:
         if "loading" not in self.__dict__:               # restart() holds these across its __init__ calls
             self.loading, self.load_status = False, {}
         self.asleep = False              # its GPU state suspended by the driver (sleep/wake)
+        self.unsafe_lock = False         # the driver lock state is uncertain; never send the engine commands
         self.parked = None               # the VRAM that state held on each card ({gpu: MiB}) from NVML at the sleep; None: unknown
         self.restore_s = 0.0             # the driver's part of the last wake
         self.max_context = int(flag_value(args, "--max-context") or 0)   # the engine's own at READY
@@ -804,7 +805,7 @@ class ProcessEngine:
         """SLEEP: the engine gives its expert cache's VRAM back (its experts stay in RAM), then the driver moves the
         rest of its GPU state to host memory and releases the VRAM. `ram_check()`, asked once the cache is down, says
         why the rest would not fit in RAM (None: it fits). Caller holds the service FIFO and the control lines.
-        ValueError: not asleep (the engine is as it was)."""
+        ValueError: not asleep (the engine is as it was). EngineDied: rollback failed or the driver lock could not be released."""
         with self.sleep_lock:
             out = self._vram_command("SLEEP", timeout)
             why = ram_check() if ram_check is not None else None
@@ -812,8 +813,16 @@ class ProcessEngine:
             if why is None:
                 held = vram.process_by_gpu(self.proc.pid)   # what the driver is about to move out of VRAM, per card
                 why = suspend.suspend(self.proc.pid)
+                if isinstance(why, suspend.UnlockFailed):
+                    self.unsafe_lock = True
+                    self._silent(why)
+                    raise EngineDied(why)
             if why is not None:
-                self._vram_command("WAKE", timeout)
+                try:
+                    self._vram_command("WAKE", timeout)
+                except (EngineDied, ValueError, OSError) as e:
+                    self._silent(str(e))
+                    raise EngineDied(str(e)) from e
                 raise ValueError(why)
             self.parked = held
             self.asleep = True
@@ -2205,14 +2214,32 @@ class ProcessEngine:
         if self.proc is None:
             return
         with self.sleep_lock:                        # a sleep in progress ends first
-            if self.asleep:                          # its GPU state back first: QUIT runs CUDA calls
+            if getattr(self, "unsafe_lock", False) and self.proc.poll() is None:
+                try:
+                    self.proc.kill()
+                    self.proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    raise EngineStuck("the engine is still releasing GPU/RAM; retry unloading after it exits") from None
+                except OSError:
+                    if self.proc.poll() is None:
+                        raise EngineStuck("the engine could not be ended; retry unloading after it exits") from None
+            if self.asleep and self.proc.poll() is None:
                 self.asleep = False
-                if suspend.resume(self.proc.pid) is not None:   # it cannot run, so QUIT would never be answered
+                why = suspend.resume(self.proc.pid)
+                if why is None:
+                    try:
+                        self._vram_command("WAKE", 120.0)
+                    except (EngineDied, ValueError, OSError) as e:
+                        why = str(e)
+                if why is not None:
                     try:
                         self.proc.kill()
                         self.proc.wait(timeout=20)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
+                    except subprocess.TimeoutExpired:
+                        raise EngineStuck("the engine is still releasing GPU/RAM; retry unloading after it exits") from None
+                    except OSError:
+                        if self.proc.poll() is None:
+                            raise EngineStuck("the engine could not be ended; retry unloading after it exits") from None
         try:
             if self.proc.poll() is None:
                 try:

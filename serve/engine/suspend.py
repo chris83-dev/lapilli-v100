@@ -46,8 +46,15 @@ def available() -> bool:
     return _driver() is not None
 
 
+class UnlockFailed(str):
+    """A checkpoint failure whose driver lock could not be released."""
+
+
 def suspend(pid: int) -> str | None:
-    """Lock `pid` and move its GPU state to host memory; None on success, else why not (the process runs on)."""
+    """Lock `pid` and move its GPU state to host memory; None on success, else why not.
+
+    UnlockFailed means the driver lock state is uncertain and the process must be ended.
+    """
     cu = _driver()
     if cu is None:
         return "the driver cannot suspend a process here"
@@ -56,8 +63,11 @@ def suspend(pid: int) -> str | None:
         return f"the driver could not lock the engine (CUresult {rc})"
     rc = cu.cuCheckpointProcessCheckpoint(int(pid), None)
     if rc != 0:
-        cu.cuCheckpointProcessUnlock(int(pid), None)
-        return f"the driver could not save the engine's GPU state (CUresult {rc})"
+        unlock_rc = cu.cuCheckpointProcessUnlock(int(pid), None)
+        why = f"the driver could not save the engine's GPU state (CUresult {rc})"
+        if unlock_rc != 0:
+            return UnlockFailed(f"{why}; the driver could not unlock the engine (CUresult {unlock_rc})")
+        return why
     return None
 
 

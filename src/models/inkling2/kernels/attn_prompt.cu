@@ -755,7 +755,7 @@ struct alignas(32) Smem70 {
 // the column (key or dimension) of accumulator element e of this lane, within its 16x16 tile
 __device__ __forceinline__ int acc_col70(int lane, int e) { return 8 * ((lane >> 3) & 1) + 4 * (e >> 2) + (lane & 2) + (e & 1); }
 
-template <bool FP8>
+template <bool FP8, bool INT8 = false>
 __global__ void __launch_bounds__(kThreads70, 1) attn_prompt_v70_kernel(const AttnPromptArgs a, const int rows, float* __restrict__ out) {
     using namespace nvcuda;
     extern __shared__ __align__(32) unsigned char smem_raw[];
@@ -797,7 +797,7 @@ __global__ void __launch_bounds__(kThreads70, 1) attn_prompt_v70_kernel(const At
     const auto far_tile = [&](int64_t k0) { return q0 - k0 - (kKeys - 1) >= kExtent; };
     for (int64_t k0 = lo / kKeys * kKeys; k0 <= hi; k0 += kKeys) {
         __syncthreads();   // every warp is done with the previous tile (and the queries are written)
-        load_tile_v70<FP8, false, kThreads70>(a, sm.t, kvh, k0, lo, hi, tid);
+        load_tile_v70<FP8, INT8, kThreads70>(a, sm.t, kvh, k0, lo, hi, tid);
         basalt::volta::cp_async_commit();
         basalt::volta::cp_async_wait<0>();
         // the bias band: row b holds the table's column d = q0 - k0 - (kKeys - 1) + b, zero outside [0, kExtent)
@@ -960,20 +960,32 @@ bool prompt_v70() {
     return cc[d] == 7;
 }
 
+// (Lapilli) the INT8 cache's prompt runs on the tensor-core kernel too: its tiles are dequantised to fp16 as the emulated
+// kernel's are. BASALT_INK_PROMPT_INT8_V70=0 (read once) sends it back to the emulated kernel.
+bool prompt_int8_v70() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_INK_PROMPT_INT8_V70");
+        return !(e != nullptr && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+
 }  // namespace
 
 void attention_prompt(const AttnPromptArgs& a, int rows, float* out, void* stream) {
     if (rows <= 0) return;
     cudaStream_t s = (cudaStream_t) stream;
-    if (prompt_v70() && !a.int8) {   // (Lapilli) a V100: the tensor-core kernel (attn_prompt_v70_kernel), fp16 and E4M3 caches
+    if (prompt_v70() && (!a.int8 || prompt_int8_v70())) {   // (Lapilli) a V100: the tensor-core kernel (attn_prompt_v70_kernel), fp16, E4M3 and INT8 caches
         const dim3 grid70((unsigned) ((rows + kPos70 - 1) / kPos70), kKvHeads);
         static bool sized70[kOptInDevices] = {};
         if (bool& z = sized70[opt_in_device()]; !z) {
             cudaFuncSetAttribute(attn_prompt_v70_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem70));
+            cudaFuncSetAttribute(attn_prompt_v70_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem70));
             cudaFuncSetAttribute(attn_prompt_v70_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem70));
             z = true;
         }
-        if (a.fp8) attn_prompt_v70_kernel<true><<<grid70, kThreads70, sizeof(Smem70), s>>>(a, rows, out);
+        if (a.int8) attn_prompt_v70_kernel<false, true><<<grid70, kThreads70, sizeof(Smem70), s>>>(a, rows, out);
+        else if (a.fp8) attn_prompt_v70_kernel<true><<<grid70, kThreads70, sizeof(Smem70), s>>>(a, rows, out);
         else attn_prompt_v70_kernel<false><<<grid70, kThreads70, sizeof(Smem70), s>>>(a, rows, out);
         check("attention_prompt (V100)");
         return;

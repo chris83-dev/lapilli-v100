@@ -102,3 +102,9 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 - `concur9_logit_hash=1`: print a hash of each accepted row's head logits on stderr.
 - `spec_log=1`: with `--draft-log`, also write each row's target distribution.
 - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.
+
+## Inkling 2 environment flags
+
+Environment variables read once by the Inkling 2 engine.
+
+- `BASALT_INK_PROMPT_INT8_V70=0`: on a V100, return the INT8 KV prompt (`--kv int8`) to the emulated attention kernel. By default it runs on the same WMMA tensor-core kernel as the fp16 and fp8 caches, dequantising each tile to fp16.

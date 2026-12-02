@@ -2857,6 +2857,18 @@ void bench_projection_l2() {
 
 }  // namespace
 
+// The second card's expert slots: a stride on 256 bytes that is also whole blocks of the weight type, since the MMQ products step
+// from one expert to the next by expert_bytes / type size (an NVFP4 block is 36 bytes).
+void test_peer_stride() {
+    bool ok = true;
+    for (uint64_t blob : {4479232ull + 4, 4479232ull, 1000000ull, 2304ull * 1152 / 2 * 3 + 16}) {
+        const uint64_t s = basalt::kernels::native_expert_stride(40, blob, 256);
+        ok = ok && s >= blob && s % 256 == 0 && s % 36 == 0;
+    }
+    std::printf("%-34s %s\n", "peer expert stride, NVFP4", ok ? "ok" : "FAIL");
+    failures += !ok;
+}
+
 int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
@@ -2893,6 +2905,7 @@ int main(int argc, char** argv) {
     test_batch_window();
     test_attention_window_boundary();
     test_router_select_plan();
+    test_peer_stride();
     std::printf("inkling2_kernels_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }

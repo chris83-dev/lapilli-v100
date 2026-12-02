@@ -210,10 +210,11 @@ public:
     /// spill copies the second card's experts to the main card too, while it has room).
     bool peer_serves(int l, int e) const { return peer_held(l, e) && !copy_[(size_t) l * geo().n_expert + e]; }
     /// Experts of layer l on the second card; their blobs are at peer_base(l) + j * peer_stride(l), j in expert order,
-    /// peer_map(l) (a device array on that card) giving each expert's j or -1.
+    /// peer_map(l) (a device array on that card) giving each expert's j or -1. The stride is a whole number of the
+    /// weights' blocks, as the main card's, because the MMQ products step from expert to expert in blocks.
     int peer_n(int l) const { return peer_n_.empty() ? 0 : peer_n_[(size_t) l]; }
     uint8_t* peer_base(int l) const { return peer_->slot_ptr(peer_first_[(size_t) l]); }
-    uint64_t peer_stride(int l) const { return (layers_[(size_t) l].expert_stride + 255) / 256 * 256; }
+    uint64_t peer_stride(int l) const;
     const int32_t* peer_map(int l) const { return peer_map_[(size_t) l]; }
     /// The layer's experts in RAM that a prompt chunk stages and the CPU computes (the spilled ones less the second card's).
     int ram_n(int l) const { return layers_[(size_t) l].n_spill - peer_n(l); }

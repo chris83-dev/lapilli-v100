@@ -874,10 +874,15 @@ constexpr uint64_t kPeerSpare = 1ull << 30;
 
 uint64_t InklingModel::peer_room(size_t) const { return peer_->room(); }
 
+uint64_t InklingModel::peer_stride(int l) const {
+    const LayerWeights& w = layers_[(size_t) l];
+    return kernels::native_expert_stride(w.gu_type, w.expert_stride, 256);   // the cache starts each slot on 256 bytes
+}
+
 model::PeerSpec InklingModel::peer_spec() const {
     model::PeerSpec s;
     s.deal = model::PeerDeal::Experts;
-    for (const auto& [l, e] : spill_order_) s.unit.push_back((layers_[(size_t) l].expert_stride + 255) / 256 * 256);
+    for (const auto& [l, e] : spill_order_) s.unit.push_back(peer_stride(l));
     s.reserve = prompt_bytes(pack_.geo) + kPeerSpare;
     return s;
 }

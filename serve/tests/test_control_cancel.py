@@ -102,7 +102,7 @@ class ControlCancelTest(unittest.TestCase):
                 else:
                     eng.slot_q, eng.slot_busy = [queue.Queue()], [True]
                     eng.slot_held, eng.slot_epoch = [0], [0]
-                    self.assertIsNone(eng._release_slot_when_done(0, cancel=threading.Event()))
+                    self.assertIsNone(eng._release_slot_when_done(0, 1, cancel=threading.Event()))
                     self.assertEqual(eng.slot_busy, [False])
                 eng.proc.kill.assert_called_once()
 

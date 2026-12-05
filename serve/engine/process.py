@@ -19,11 +19,11 @@ Protocol (one line each):
     and the tokens it holds.
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
     engine runs adds after it); `PFREE <handle>` drops it.
-  * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded>]]]`
+  * batch slots: `BGEN <slot> <rid> <max_new> ...` (`rid`: the request's identity, rising with each BGEN) -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded>]]]`
     (finish `room`: the KV pool had no room for the slot to go on); `BWAIT <slot>` instead of BADM: the KV pool has no
     room for the request now, it waits for a slot's BDONE and asks again; with
     `logprobs=K`, one `BP <slot> <id> <lp> [...]` line per kept pick ahead of its `BT` line;
-    `BSTOP <slot>`; `BYIELD <slot>` makes a long prompt read give way (answered by `YIELDED <slot> <n>`);
+    `BSTOP <slot> <rid>` (ends that request only: one for an earlier request of the slot is dropped); `BYIELD <slot>` makes a long prompt read give way (answered by `YIELDED <slot> <n>`);
     `more=1` on a BGEN: another request waits to be admitted, so the engine waits briefly for its lines before its next round.
   * solo in a slot (INFO solo_any_slot=1): `SGEN <slot> <max_new> [k=v ...] <ids>` (SGENI with embeddings) is a GEN on
     that slot's own state, answered like a GEN.
@@ -40,6 +40,7 @@ Protocol (one line each):
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import math
 import os
@@ -307,6 +308,8 @@ class ProcessEngine:
         self.pump, self.err_pump, self.log = None, None, None
         if "sleep_lock" not in self.__dict__:            # sleep, wake and close never overlap, across restarts too
             self.sleep_lock = threading.RLock()
+        if "_batch_ids" not in self.__dict__:            # a request's identity in the batch protocol, across restarts too
+            self._batch_ids = itertools.count(1)
         self.ended, self.unloaded = True, True
         if "loading" not in self.__dict__:               # restart() holds these across its __init__ calls
             self.loading, self.load_status = False, {}
@@ -1210,7 +1213,7 @@ class ProcessEngine:
             if line.startswith(until) or line.startswith("ERR"):
                 return line
 
-    def _release_slot_when_done(self, slot: int, stream: int | None = None, wait_s: float = 0.0, cancel=None,
+    def _release_slot_when_done(self, slot: int, rid: int, stream: int | None = None, wait_s: float = 0.0, cancel=None,
                                 born: int | None = None):
         """BSTOP a slot whose consumer left and free it at BDONE; `stream` (the tokens of the prompt and the tokens so
         far) becomes what the slot holds. Waits up to `wait_s` for the BDONE (or, while `cancel` is unset, until the
@@ -1222,7 +1225,7 @@ class ProcessEngine:
             slots = self.slot_q
             target = (self.proc, self.wlock)
         try:
-            self._send(f"BSTOP {slot}", target=target)
+            self._send(f"BSTOP {slot} {rid}", target=target)
         except EngineDied:
             pass
         proc, q = target[0], slots[slot]
@@ -1505,7 +1508,7 @@ class ProcessEngine:
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
-        slot, slot_gen, gen0, reserved, reserved_gen = None, None, None, None, None
+        slot, slot_gen, gen0, reserved, reserved_gen, rid = None, None, None, None, None, None
         solo_slot, run0, run_size, ctl_epoch = None, 0, 0, 0
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
@@ -1692,8 +1695,9 @@ class ProcessEngine:
                             self.slot_q[slot].get_nowait()
                         with self.slot_cv:              # another request waits to be admitted: the engine waits for it
                             more = " more=1" if self.waiting > 0 else ""   # before its next round (BGEN more=1)
-                        head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
-                                else f"BGEN {slot} {left}{gen_keys()}{more}")
+                        rid = next(self._batch_ids)
+                        head = (f"BGENI {slot} {rid} {left}{gen_keys()}{more} {embeddings}" if embeddings
+                                else f"BGEN {slot} {rid} {left}{gen_keys()}{more}")
                         self._send(f"{head} {ref()}")
                         self._hold(slot, 0)                     # admission overwrites the slot
                         phase = "admit"
@@ -1774,7 +1778,7 @@ class ProcessEngine:
                 heard = beat = time.monotonic()
                 while True:
                     if not stop_sent and not going_solo and stop_soon is not None and stop_soon.is_set():
-                        self._send(f"BSTOP {slot}")             # the windows under way still come, then BDONE
+                        self._send(f"BSTOP {slot} {rid}")       # the windows under way still come, then BDONE
                         stop_sent = True
                     try:
                         last = max(heard, getattr(self, "batch_progress", 0.0))
@@ -1785,7 +1789,7 @@ class ProcessEngine:
                             phase = "none"
                             raise self._batch_timeout(proc, f"the engine stopped answering batch slot {slot}")
                         if cancel.is_set() and not stop_sent:
-                            self._send(f"BSTOP {slot}")
+                            self._send(f"BSTOP {slot} {rid}")
                             stop_sent = True
                         if time.monotonic() - beat >= 10.0:
                             beat = time.monotonic()
@@ -1806,13 +1810,13 @@ class ProcessEngine:
                             out.append(t)
                             if cancel.is_set():
                                 if not stop_sent:
-                                    self._send(f"BSTOP {slot}")
+                                    self._send(f"BSTOP {slot} {rid}")
                                     stop_sent = True
                                 continue
                             yield t
                         if not going_solo and not stop_sent and not cancel.is_set() and \
                                 self._may_go_solo(int(max_new) - len(out), solo_again, embeddings):
-                            self._send(f"BSTOP {slot}")         # alone now: continue solo
+                            self._send(f"BSTOP {slot} {rid}")   # alone now: continue solo
                             going_solo = True
                     elif line.startswith("BDONE "):
                         phase = "none"
@@ -1871,7 +1875,7 @@ class ProcessEngine:
                 if phase == "slot":
                     self._hold(slot, 0)
                     stream = size() + len(out) - gen0 if gen0 is not None and len(out) > gen0 else None
-                    f = self._release_slot_when_done(slot, stream, wait_s=self.BDONE_WAIT_S, cancel=cancel,
+                    f = self._release_slot_when_done(slot, rid, stream, wait_s=self.BDONE_WAIT_S, cancel=cancel,
                                                      born=slot_gen)
                     if f is not None:
                         self._bdone_last(f)

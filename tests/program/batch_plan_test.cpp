@@ -1,5 +1,7 @@
 // tests/program/batch_plan_test.cpp - a round's windows over a batch's rows: each slot's rows of the cap by its drafts'
-// chances or max-min fair over its own window, and the first-fit groups that run as one batch (CPU).
+// chances or max-min fair over its own window, and the first-fit groups that run as one batch; the identity of a slot's
+// request (CPU).
+#include "program/serve/batch_identity.hpp"
 #include "program/serve/batch_plan.hpp"
 #include "program/serve/prompt_window.hpp"
 #include "basalt/model/prefill_yield.hpp"
@@ -7,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <functional>
+#include <string>
 #include <vector>
 
 namespace {
@@ -22,30 +25,63 @@ struct TestClock {
     static time_point now() { return time; }
 };
 
+void batch_identity() {
+    using basalt::program::serve::parse_batch_identity;
+    using basalt::program::serve::SlotRequests;
+    int slot = -1;
+    uint64_t rid = 0;
+    const char* end = nullptr;
+    const char* line = "  2  17 64 temperature=0 1,2";
+    check(parse_batch_identity(line, slot, rid, end) && slot == 2 && rid == 17 && std::string(end) == " 64 temperature=0 1,2",
+          "a slot and an identity lead the rest of a BGEN line");
+    check(parse_batch_identity("0 5", slot, rid, end) && slot == 0 && rid == 5 && *end == '\0', "a BSTOP line ends at its identity");
+    for (const char* bad : {"", "3", "3 ", "x 1", "-1 1", "0 0", "0 -3", "0 1x", "0 99999999999999999999"})
+        check(!parse_batch_identity(bad, slot, rid, end), (std::string("refused: '") + bad + "'").c_str());
+
+    SlotRequests requests;
+    check(!requests.stop(0, 1) && !requests.stopped(0), "a stop before any request names none");
+    requests.begin(0, 10);
+    check(requests.stop(0, 10) && requests.stopped(0), "a stop ends the request it names");
+    requests.begin(0, 11);
+    check(!requests.stopped(0), "the next request of the slot starts running");
+    check(!requests.stop(0, 10) && !requests.stopped(0), "a late stop for the earlier request ends nothing");
+    check(!requests.stop(1, 11) && !requests.stopped(0), "a stop names the slot too");
+    requests.begin(1, 12);
+    check(requests.stop(0, 11) && requests.stopped(0) && !requests.stopped(1), "a stop reaches its own slot only");
+    requests.begin(0, 13);
+    check(requests.stop(0, 13) && requests.stopped(0), "a stop that comes while the request is admitted stays with it");
+}
+
 void prompt_windows() {
     using basalt::program::serve::prompt_window_queue;
-    struct Slot { bool active, stop; };
-    std::vector<Slot> slots = {{true, false}, {false, false}};
-    std::deque<std::string> commands = {"BSTOP 0", "BSTOP 1"};
-    check(!prompt_window_queue(commands, slots) && slots[0].stop && !slots[1].stop &&
-          commands == std::deque<std::string>{"BSTOP 1"}, "a stop for the slot being admitted stays queued");
-    slots[0].stop = false;
-    commands = {"BGEN 1 4 3,4", "BSTOP 0"};
-    check(!prompt_window_queue(commands, slots) && commands.size() == 2 && !slots[0].stop,
+    struct Slot { bool active; };
+    std::vector<Slot> slots = {{true}, {false}};
+    std::vector<std::string> handed;
+    const auto stop = [&](const std::string& line) { handed.push_back(line); };
+    std::deque<std::string> commands = {"BSTOP 0 5", "BSTOP 1 6"};
+    check(prompt_window_queue(commands, slots, stop) && commands.empty() &&
+          handed == std::vector<std::string>{"BSTOP 0 5", "BSTOP 1 6"},
+          "the stops at the head of the queue go to the slots' requests before the next window");
+    handed.clear();
+    commands = {"BGEN 1 6 4 3,4", "BSTOP 0 5"};
+    check(!prompt_window_queue(commands, slots, stop) && commands.size() == 2 && handed.empty(),
           "a later stop cannot overtake an admission");
     commands.pop_front();
-    check(prompt_window_queue(commands, slots) && commands.empty() && slots[0].stop,
+    check(prompt_window_queue(commands, slots, stop) && commands.empty() && handed.size() == 1,
           "an active slot's stop reaches the batch round before its next window");
-    slots[0].stop = false;
-    commands = {"TRACE", "BSTOP 0"};
-    check(prompt_window_queue(commands, slots) && slots[0].stop && commands == std::deque<std::string>{"TRACE"},
+    handed.clear();
+    commands = {"TRACE", "BSTOP 0 5"};
+    check(prompt_window_queue(commands, slots, stop) && handed == std::vector<std::string>{"BSTOP 0 5"} &&
+          commands == std::deque<std::string>{"TRACE"},
           "a stop queued behind a TRACE reaches the round and the TRACE stays in the queue");
+    handed.clear();
     commands = {"TRACE", "GEN 1 4 hello"};
-    check(!prompt_window_queue(commands, slots) && commands == std::deque<std::string>{"TRACE", "GEN 1 4 hello"},
+    check(!prompt_window_queue(commands, slots, stop) && commands == std::deque<std::string>{"TRACE", "GEN 1 4 hello"} &&
+          handed.empty(),
           "the walk ends at the first line that is neither a leading stop nor a TRACE");
     commands.clear();   // an empty queue: only the missing active slot can refuse the window
     slots[0].active = false;
-    check(!prompt_window_queue(commands, slots), "no active slot: no window ready");
+    check(!prompt_window_queue(commands, slots, stop), "no active slot: no window ready");
 
     using basalt::program::serve::prompt_decode_windows;
     using namespace std::chrono_literals;
@@ -113,7 +149,7 @@ void prompt_yield() {
     check(!prompt_yield_queue(commands, 1), "one yield request parks a read once");
 
     using basalt::program::serve::prompt_first_windows;
-    struct Slot { bool active; int produced; int max_new; bool stop = false; };
+    struct Slot { bool active; int produced; int max_new; };
     std::vector<Slot> slots = {{false, 0, 20}, {true, 0, 64}, {true, 3, 64}};
     int windows = 0;
     const auto ready = [] { return true; };
@@ -138,15 +174,25 @@ void prompt_yield() {
     windows = 0;
     check(prompt_first_windows(slots, [] { return false; }, ready, [&] { ++windows; ++slots[2].produced; return true; }) && windows == 64,
           "a KV-stalled admitted slot cannot monopolize control while an older decoder advances");
-    commands = {"BSTOP 1"};
+    using basalt::program::serve::parse_batch_identity;
+    using basalt::program::serve::SlotRequests;
+    SlotRequests requests;
+    requests.begin(1, 6);
+    const auto stop = [&](const std::string& line) {
+        int b = -1;
+        uint64_t rid = 0;
+        const char* end = nullptr;
+        if (parse_batch_identity(line.c_str() + 6, b, rid, end)) requests.stop(b, rid);
+    };
+    commands = {"BSTOP 1 6"};
     windows = 0;
-    check(prompt_first_windows(slots, [] { return false; }, [&] { return basalt::program::serve::prompt_window_queue(commands, slots); },
-                               [&] { ++windows; slots[1].active = !slots[1].stop; return true; }) && windows == 1 && commands.empty(),
+    check(prompt_first_windows(slots, [] { return false; }, [&] { return basalt::program::serve::prompt_window_queue(commands, slots, stop); },
+                               [&] { ++windows; slots[1].active = !requests.stopped(1); return true; }) && windows == 1 && commands.empty(),
           "a queued stop ends the admitted slot before the parked read resumes");
     slots[1].active = true;
-    commands = {"PMATCH 9", "BSTOP 1"};
+    commands = {"PMATCH 9", "BSTOP 1 6"};
     windows = 0;
-    check(prompt_first_windows(slots, [] { return false; }, [&] { return basalt::program::serve::prompt_window_queue(commands, slots); },
+    check(prompt_first_windows(slots, [] { return false; }, [&] { return basalt::program::serve::prompt_window_queue(commands, slots, stop); },
                                [&] { ++windows; return true; }) && windows == 0 && commands.size() == 2,
           "pending control commands retain their place before extra first windows");
 
@@ -189,6 +235,7 @@ bool sound(const std::vector<int>& rows, const Groups& g, int cap) {
 }  // namespace
 
 int run_batch_plan_test() {
+    batch_identity();
     prompt_windows();
     prompt_yield();
     using basalt::program::serve::batch_groups;

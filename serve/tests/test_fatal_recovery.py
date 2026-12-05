@@ -24,6 +24,9 @@ print('READY 4096 stop',flush=True)
 for line in sys.stdin:
  if line.startswith('QUIT'):break
  if line.startswith(('GEN','BGEN')):
+  if line.startswith('BGEN '):
+   _, slot, rid, max_new, *_ = line.split()
+   int(slot); int(rid); int(max_new)
   if not state.exists():
    state.write_text('first request was attempted')
    if mode=='invalid':print('ERR prompt exceeds context',flush=True)

@@ -23,7 +23,11 @@ def send(eng: Engine, kind: str, slot: int, ids: list[int], more: bool = False, 
     verb = kind + ("I" if image else "")
     keys = " more=1" if more else ""
     payload = f" {image}" if image else ""
-    line = f"{verb} {slot} 8 temperature=0{keys}{payload} " + ",".join(map(str, ids))
+    named = f"{slot}"
+    if kind == "BGEN":
+        eng.rid += 1
+        named += f" {eng.rid}"
+    line = f"{verb} {named} 8 temperature=0{keys}{payload} " + ",".join(map(str, ids))
     eng.send(line + (f"\nBYIELD {slot}" if yield_now else ""))
 
 

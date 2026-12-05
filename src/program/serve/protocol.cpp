@@ -304,7 +304,7 @@ int Runtime::init_protocol() {
                 std::istringstream is(head_line);
                 for (std::string w; is >> w;) tk.push_back(w);
             }
-            const size_t lead = tk[0] == "PROMPT" ? 1 : tk[0] == "GENT" ? 2 : 3;   // the command, [the slot,] max_new
+            const size_t lead = tk[0] == "PROMPT" ? 1 : tk[0] == "GENT" ? 2 : tk[0] == "BGENT" ? 4 : 3;   // the command, [the slot, [the identity,]] max_new
             std::string head = tk[0] == "PROMPT" ? tk[0] : tk[0].substr(0, tk[0].size() - 1);
             long long nbytes = -1;
             std::string plain_text;

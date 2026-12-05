@@ -167,14 +167,14 @@ public:
     bool prompt_window_ready() {
         if (halted() || !batch_on()) return false;
         std::lock_guard<std::mutex> lk(in_mu);
-        return prompt_window_queue(in_lines, bs);
+        return prompt_window_queue(in_lines, bs, [this](const std::string& l) { batch_stop(l); });
     }
     /// The windows beside a prompt read go on whatever waits behind the read (the next request's command is taken once
     /// the read is done either way); the stops at the front of the queue apply first.
     bool beside_window_ready() {
         if (halted() || !batch_on()) return false;
         std::lock_guard<std::mutex> lk(in_mu);
-        prompt_window_queue(in_lines, bs);
+        prompt_window_queue(in_lines, bs, [this](const std::string& l) { batch_stop(l); });
         return true;
     }
     bool next_batch_window() override;
@@ -1354,7 +1354,7 @@ bool SessionRuntime::next_batch_window() {
     for (const int b : order) {   // preempted slots resume oldest first; a younger one waits behind an older one
         BSlot& sl = bs[(size_t) b];
         if (!sl.swapped) continue;
-        if (sl.stop) {   // a stopped request ends without coming back (end_slot drops its swapped state and cache)
+        if (stopped(b)) {   // a stopped request ends without coming back (end_slot drops its swapped state and cache)
             end_slot(b, "cancel");
             continue;
         }
@@ -1392,7 +1392,7 @@ bool SessionRuntime::next_batch_window() {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
-        if (sl.stop) {   // a stopped request that cannot run its window ends here
+        if (stopped(b)) {   // a stopped request that cannot run its window ends here
             end_slot(b, "cancel");
             continue;
         }

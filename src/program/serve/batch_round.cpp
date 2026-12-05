@@ -212,7 +212,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                 ++scan_rows;
                 const int32_t y = out_[(size_t) i];
                 const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-                if (eos || sl.stop || sl.produced + scan_rows >= sl.max_new || sl.p + scan_rows + 2 > ctx) break;
+                if (eos || stopped(b) || sl.produced + scan_rows >= sl.max_new || sl.p + scan_rows + 2 > ctx) break;
             }
             // the first pick the grammar refuses is drawn again under its mask, and the window ends there; with no token
             // allowed at all the slot ends after the valid picks before it, as an error
@@ -247,7 +247,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             // If the masked pick equals the next already-verified linear draft token, rows miss+1.. ran on the exact
             // same prefix, KV state, penalty history, and RNG counter; keep accepting and scanning them in this pass.
             const bool y_eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-            if (!cont_ok || miss + 1 >= T || win_[(size_t) miss + 1] != y || y_eos || sl.stop ||
+            if (!cont_ok || miss + 1 >= T || win_[(size_t) miss + 1] != y || y_eos || stopped(b) ||
                 sl.produced + (miss + 1) >= sl.max_new || sl.p + (miss + 1) + 2 > ctx)
                 break;
             a = miss + 1;
@@ -279,7 +279,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         if (sl.sfx) sl.sfx->append(y);
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-        fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
+        fin = eos ? "stop" : stopped(b) ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
     }
     if (grammar_dead && fin == nullptr) fin = "error";
     const int emitted = (int) (sl.produced - sent0);
@@ -770,7 +770,7 @@ bool Runtime::batch_round() {
         bool any_reading = false;
         for (int b = 0; b < (int) bs.size(); ++b) {
             if (split_pipe_->slot_inflight(b)) continue;
-            if (bs[(size_t) b].active && bs[(size_t) b].stop) {
+            if (bs[(size_t) b].active && stopped(b)) {
                 end_slot(b, "cancel");
                 std::fflush(stdout);
                 continue;
@@ -851,7 +851,7 @@ bool Runtime::batch_round() {
     for (int b = 0; b < (int) bs.size(); ++b) {
         // a stopped request ends before another window feeds a token: the solo loop ends at the window boundary the same
         // way, so what the slot keeps is the tokens its client saw (the client continues the conversation from there)
-        if (bs[(size_t) b].active && bs[(size_t) b].stop) {
+        if (bs[(size_t) b].active && stopped(b)) {
             end_slot(b, "cancel");
             std::fflush(stdout);
             continue;

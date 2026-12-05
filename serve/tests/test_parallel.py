@@ -106,7 +106,7 @@ def reply(ids):            # the rest of the reply after what the prompt already
     R = list(b"ok, " + b"la " * 15 + b"done." if long_one else b"ok, done.") + [257]
     k = max(k for k in range(len(R)) if k == 0 or ids[-k:] == R[:k])
     return R[k:]
-active = {}          # slot -> [tokens left, max_new, produced, the prompt's ids, every token it will answer]
+active = {}          # slot -> [tokens left, max_new, produced, the prompt's ids, every token it will answer, rid]
 held_slot = {}       # slot -> the ids its idle conversation holds
 def match(b, ids):   # what a slot's idle conversation continues of a prompt: its whole stream when that starts the
     # prompt, else 0 - a shared head alone is another conversation, as the engine reports it
@@ -168,8 +168,9 @@ while True:
     if line == "STATS":
         continue                              # the console's figures: this stub sends none
     if line.startswith("BSTOP "):
-        b = int(line.split()[1])
-        if b in active:
+        _, slot, rid = line.split()
+        b, rid = int(slot), int(rid)
+        if b in active and active[b][5] == rid:   # a stop for an earlier request of the slot ends nothing
             active[b][1] = 0
             stopped.add(b)
         continue
@@ -186,7 +187,8 @@ while True:
     if line.startswith(("GEN ", "BGEN ", "SGEN ")):
         f = line.split()
         slot = int(f[1]) if f[0] in ("BGEN", "SGEN") else None
-        max_new = int(f[2] if slot is not None else f[1])
+        rid = int(f[2]) if f[0] == "BGEN" else None
+        max_new = int(f[3] if rid is not None else f[2] if slot is not None else f[1])
         bslot = slot if f[0] == "BGEN" else None      # SGEN: a solo run on that slot's own state
         ids = f[-1].split(",")
         if f[-1].startswith("#"):                 # a held prompt, then the ids this run adds after it
@@ -279,7 +281,7 @@ while True:
         if bslot is not None:
             cont = fin == "length" and max_new > 1
             if cont:
-                active[slot] = [toks[1:], max_new, 1, [int(x) for x in ids], toks]
+                active[slot] = [toks[1:], max_new, 1, [int(x) for x in ids], toks, rid]
             else:
                 held_slot[slot] = [int(x) for x in ids] + toks[:out][:-1]
             print(f"BADM {slot} {1 if cont else 0}", flush=True)
@@ -1517,7 +1519,8 @@ class RestartRaces(unittest.TestCase):
         e.slot_epoch = [0]
         e.slot_drafts = [None]
         e.wlock = threading.Lock()
-        e._send = lambda line, **kw: None
+        sent = []
+        e._send = lambda line, **kw: sent.append(line)
         e.alive = lambda: True
 
         def send_bdone():
@@ -1527,8 +1530,9 @@ class RestartRaces(unittest.TestCase):
         t = threading.Thread(target=send_bdone)
         t.start()
         cancel = threading.Event()
-        f = e._release_slot_when_done(0, stream=42, wait_s=0.02, cancel=cancel)
+        f = e._release_slot_when_done(0, 7, stream=42, wait_s=0.02, cancel=cancel)
         t.join(5)
+        self.assertEqual(sent, ["BSTOP 0 7"])
         self.assertIsNotNone(f)
         self.assertFalse(e.slot_busy[0])
         self.assertEqual(e.slot_held[0], 41)
@@ -1553,7 +1557,7 @@ class RestartRaces(unittest.TestCase):
                     return terminal
 
                 old_q.get.side_effect = get
-                self.assertIsNone(e._release_slot_when_done(0, wait_s=1, born=1))
+                self.assertIsNone(e._release_slot_when_done(0, 1, wait_s=1, born=1))
                 self.assertEqual(e.slot_held, held)
                 self.assertEqual(e.slot_epoch, [7] * len(held))
                 self.assertEqual(e.slot_busy, [True] * len(held))

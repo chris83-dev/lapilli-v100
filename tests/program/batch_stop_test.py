@@ -35,6 +35,7 @@ def default_fixtures(model: str) -> Path:
 class Engine:
     def __init__(self, cmd: list[str], log_path: Path):
         self.log = open(log_path, "w")
+        self.rid = 0   # the identity of the latest BGEN
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1)
         while True:
             line = self.p.stdout.readline()
@@ -68,7 +69,8 @@ class Engine:
 
 def admit(eng: Engine, ids: list[int], max_new: int) -> tuple[list[int], int]:
     """BGEN into slot 0: the tokens the admission wrote and the tokens it reused; the slot decodes on."""
-    eng.send(f"BGEN 0 {max_new} {','.join(map(str, ids))}")
+    eng.rid += 1
+    eng.send(f"BGEN 0 {eng.rid} {max_new} {','.join(map(str, ids))}")
     toks: list[int] = []
     reused = -1
     while True:
@@ -105,13 +107,13 @@ def main() -> int:
                     f = eng.read().split()
                     if f[0] == "BT":
                         toks.extend(int(x) for x in f[2:])
-                eng.send("BSTOP 0")
+                eng.send(f"BSTOP 0 {eng.rid}")
                 kept = toks[:j]
                 while eng.read().split()[0] != "BDONE":
                     pass
                 conversation = prompt + kept + [prompt[-1]]
                 _, reused = admit(eng, conversation, 2)
-                eng.send("BSTOP 0")
+                eng.send(f"BSTOP 0 {eng.rid}")
                 while eng.read().split()[0] != "BDONE":
                     pass
                 want = len(prompt) + j - 1

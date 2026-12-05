@@ -60,6 +60,16 @@ std::vector<ImgKey> Runtime::imgs_below(const std::vector<ImgKey>& all, int64_t 
     return v;
 }
 
+void Runtime::batch_stop(const std::string& line) {
+    int b = -1;
+    uint64_t rid = 0;
+    const char* end = nullptr;
+    if (!parse_batch_identity(line.c_str() + 6, b, rid, end) || b >= (int) bs.size())
+        basalt::log::warn("basalt serve", "a stop without a slot and request identity: %s", line.c_str());
+    else
+        slot_requests.stop(b, rid);
+}
+
 bool Runtime::batch_on() { for (const BSlot& b : bs) if (b.active) return true; return false; }
 
 void Runtime::gaps_flush() {
@@ -223,11 +233,10 @@ Flow Runtime::dispatch() {
         }
         if (!got && !next_line(line)) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
-    // the slots: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
+    // --batch: BSTOP <slot> <rid> ends that request at its next batch window; BGEN <slot> <rid> <max_new> ... reads the
     // request's prompt and first token as a GEN 1, then continues it in that slot
     if (line.rfind("BSTOP ", 0) == 0) {
-        const int b = std::atoi(line.c_str() + 6);
-        if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+        batch_stop(line);
         return Flow::next;
     }
     if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
@@ -321,17 +330,20 @@ Flow Runtime::dispatch() {
     }
     if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
         const bool bimg = line.rfind("BGENI ", 0) == 0;
-        char* e1 = nullptr;
-        const long b = std::strtol(line.c_str() + (bimg ? 6 : 5), &e1, 10);
+        const char* e1 = line.c_str() + (bimg ? 6 : 5);
+        int b = -1;
+        uint64_t rid = 0;
+        const bool named = parse_batch_identity(e1, b, rid, e1);
         char* e2 = nullptr;
-        const long long mn = std::strtoll(e1, &e2, 10);
-        if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
-            drop_gent_ref(*this, e2);
-            std::printf("ERR BGEN: no such free slot (%d slots) or a bad max_new\n", o.batch);
+        const long long mn = named ? std::strtoll(e1, &e2, 10) : 0;
+        if (!named || bs.empty() || b >= (int) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
+            drop_gent_ref(*this, e1);
+            std::printf("ERR BGEN: no request identity, no such free slot (--batch %d) or a bad max_new\n", o.batch);
             std::fflush(stdout);
             return Flow::next;
         }
-        admit_slot = (int) b;
+        slot_requests.begin(b, rid);
+        admit_slot = b;
         admit_max_new = mn;
         std::string rest(e2);
         const size_t more = rest.find(" more=1");

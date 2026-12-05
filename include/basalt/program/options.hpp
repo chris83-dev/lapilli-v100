@@ -85,8 +85,9 @@ struct CommonOptions {
     bool more_samplers = false;
     bool kv_pool = true;               ///< --kv-pool on|off: a model with a KV pool backs every slot's cells from it (off: each slot's own, fixed)
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
-    /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
-    /// continues in slot <slot> of the batch windows (`BT <slot> <id> [<id> ...]` lines, then `BDONE <slot> ...`).
+    /// sent as `BGEN <slot> <rid> <max_new> ...` (<rid>: the request's identity, 1 or more) reads its prompt and its
+    /// first token through the usual path, then continues in slot <slot> of the batch windows (`BT <slot> <id> [<id> ...]`
+    /// lines, then `BDONE <slot> ...`). `BSTOP <slot> <rid>` ends that request only.
     /// The model makes its slots from its KV pool (ModelAdapter::pool_slots): --max-running caps them.
     int batch = 0;
     /// --max-running N: the most requests a model whose slots come from its KV pool runs at once (vLLM's max_num_seqs;

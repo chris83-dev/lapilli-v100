@@ -38,6 +38,7 @@ def fixture_ids(fixtures: Path, name: str) -> str:
 class Engine:
     def __init__(self, cmd: list[str], log_path: Path):
         self.log = open(log_path, "w")
+        self.rid = 0   # the identity of the latest BGEN
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1)
         while True:
             line = self.p.stdout.readline()
@@ -92,7 +93,8 @@ def run_slots(eng: Engine, jobs: list[tuple[int, str]], max_new: int) -> dict[in
         return None
 
     for b, ids in jobs:
-        eng.send(f"BGEN {b} {max_new} {ids}")
+        eng.rid += 1
+        eng.send(f"BGEN {b} {eng.rid} {max_new} {ids}")
         while handle(eng.read(), b) != b:
             pass
     while live:

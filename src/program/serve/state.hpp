@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../cli/tokens.hpp"
+#include "batch_identity.hpp"
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
@@ -354,9 +355,14 @@ public:
     uint64_t ready_rss{};
     uint64_t shed_drop{};
     std::string line{};
-    // ---- the slots: the slots of the batch windows
+    // ---- --batch: the slots of the batch windows
+    /// The request each slot holds (BGEN's identity); a BSTOP ends the request it names.
+    SlotRequests slot_requests{};
+    /// A BSTOP line: the slot's request it names is stopped; one for another request of the slot is dropped.
+    void batch_stop(const std::string& line);
+    bool stopped(int b) const { return slot_requests.stopped(b); }
     struct BSlot {
-        bool active = false, stop = false;
+        bool active = false;
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;

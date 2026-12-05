@@ -40,18 +40,16 @@ bool prompt_first_windows(Slots& slots, Halted halted, Ready ready, Next next) {
     return true;
 }
 
-/// Apply leading stops for active slots. A line that is exactly "TRACE" is passed over and stays in the queue:
+/// Hand the leading BSTOP lines to `stop`. A line that is exactly "TRACE" is passed over and stays in the queue:
 /// dispatch takes it later, and its trace_reply is a no-op once a window's gaps_flush answered it. Any other
 /// command keeps its place before the next window.
-template <class Slot>
-bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slots) {
+template <class Slot, class Stop>
+bool prompt_window_queue(std::deque<std::string>& lines, const std::vector<Slot>& slots, Stop stop) {
     for (size_t i = 0; i < lines.size();) {
         const std::string& cmd = lines[i];
         if (cmd == "TRACE") { ++i; continue; }   // passed over, not popped: the walk continues past it
         if (cmd.rfind("BSTOP ", 0) != 0) return false;
-        const int b = std::atoi(cmd.c_str() + 6);
-        if (b < 0 || b >= (int) slots.size() || !slots[(size_t) b].active) return false;
-        slots[(size_t) b].stop = true;
+        stop(cmd);
         lines.erase(lines.begin() + (long) i);
     }
     for (const Slot& s : slots)

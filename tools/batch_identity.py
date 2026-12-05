@@ -11,6 +11,11 @@ all N run together, one per slot, at temperature 0. Every slot's tokens, alone a
 Prints per slot count the aggregate tokens per second of the together run (every slot's tokens over the wall time from the
 first request to the last one's end), the experts the engine put in RAM, and IDENTICAL or DIFFERS per slot; `--out` keeps
 every token, so two builds' runs can be compared. Exit 1 when any slot differs, 2 when the engine fails.
+
+The engines must place the same experts on the card: a row's bits depend on its experts being in RAM (batching.md), and a near
+tie in a greedy run can flip on that. A model that spills experts to RAM plans a different set per slot count (the slots' own
+memory), so pin one set with `-- --expert-cache K`, a K that fits the largest slot count. The tool prints a note when the
+engines' RAM expert counts differ.
 """
 from __future__ import annotations
 
@@ -137,6 +142,7 @@ def main() -> int:
         print(f"one slot: {e} (see {log})")
         return 2
     report["reference"] = ref
+    ref_ram = ram_experts(log)
     for n in [int(s) for s in a.slots.split(",")]:
         ids = [prompt_ids(PROMPTS[j % len(PROMPTS)]) for j in range(n)]
         log = Path(a.log_dir) / f"batch_identity.{n}.log"
@@ -162,6 +168,8 @@ def main() -> int:
         differs |= not all(same)
         rate = total / wall if wall > 0 else 0.0
         ram = ram_experts(log)
+        if ram != ref_ram:
+            print(f"note: {ref_ram} experts in RAM in the one-slot engine, {ram} here: differing placement can flip a near tie")
         print(f"{n} slots: {total} tokens in {wall:.2f} s = {rate:.1f} tok/s together, {ram} experts in RAM; " +
               ", ".join(f"slot {b} {PROMPTS[b % len(PROMPTS)]} {'IDENTICAL' if s else 'DIFFERS'}" for b, s in enumerate(same)))
         report["slots"][str(n)] = {"tok_s": rate, "tokens": total, "wall_s": wall, "ram_experts": ram,

@@ -128,7 +128,14 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // hundred MiB of device memory for code that never runs.  The expert cache's sizing keeps back room for what loads
     // later (`kLazyKernelsMib`).  CUDA_MODULE_LOADING=EAGER restores the up-front load; batched serving sets it (below).
     const bool module_loading_set = std::getenv("CUDA_MODULE_LOADING") != nullptr;
-    if (!module_loading_set) basalt::platform::set_env("CUDA_MODULE_LOADING", "LAZY");
+    if (!module_loading_set) {
+        // gpu-mode peer launches the second card's kernels from the doorbell's thread while the main thread waits on them;
+        // a kernel loaded lazily meanwhile stops both, so peer mode loads every kernel up front
+        bool peer = false;
+        for (int i = 1; i + 1 < argc; ++i)
+            if (std::strcmp(argv[i], "--gpu-mode") == 0 && std::strcmp(argv[i + 1], "peer") == 0) peer = true;
+        basalt::platform::set_env("CUDA_MODULE_LOADING", peer ? "EAGER" : "LAZY");
+    }
     program::PackIdentity identity;
     if (const auto code = find_model(argc, argv, adapter, identity)) return *code;
     auto fill_adapter_meta = [&](CommonOptions& opts) {

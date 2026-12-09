@@ -275,12 +275,31 @@ function resumeMoteur(o) {
   const t = morceaux.join(", ");
   return t.charAt(0).toUpperCase() + t.slice(1);
 }
+// (v0.13) where an engine flag comes from, as /api/engine-settings "running" says it
+const ORIGINES = {config: ["config file", "fichier de config"], "command line": ["command line", "ligne de commande"],
+                  page: ["set here", "réglé ici"], default: ["default", "par défaut"], engine: ["engine's choice", "choix du moteur"],
+                  server: ["server", "le serveur"]};
+function dessinerRoule(liste) {
+  const d = $("m-roule");
+  d.hidden = !Array.isArray(liste) || !liste.length;
+  if (d.hidden) return;
+  const cle = JSON.stringify(liste) + document.documentElement.lang;
+  const dl = $("m-roule-liste");
+  if (dl.dataset.cle === cle) return;              // the same flags: nothing redrawn (an open list keeps its scroll)
+  dl.innerHTML = liste.map((r) => {
+    const o = ORIGINES[r.source] || [r.source, r.source];
+    return `<div class="roule__ligne"><dt>${esc(r.flag)}</dt><dd><span class="roule__valeur">${r.value === "" ? esc(tr("on", "activé")) : esc(r.value)}</span>` +
+      `<span class="defaut__source" data-source="${esc(r.source)}">${esc(tr(o[0], o[1]))}</span></dd></div>`;
+  }).join("");
+  dl.dataset.cle = cle;
+}
 function dessinerReglagesMoteur() {
   dessinerDefauts();                                 // (v0.13) the Default answers card reads the same answer
   const m = reglagesMoteur, carte = $("carte-reglages-moteur");
   carte.hidden = !(m && m.supported);
   ligneContexte();                                 // the drawer's link to this card follows it
   if (carte.hidden) return;
+  dessinerRoule(m.running);
   const c = m.context || {}, v = m.vision || {}, st = m.state || {};
   const occupeM = st.status === "pending" || st.status === "applying";
   const voulu = {context: (choixMoteur && choixMoteur.context) || c.value, vision: (choixMoteur && choixMoteur.vision) || v.value};

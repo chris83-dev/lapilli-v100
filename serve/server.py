@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
 from serve.config import (build_parser, catalog_settings, check_engine_flags,  # noqa: E402
-                          engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on,
+                          engine_flags_of, engine_groups, grammar_words, model_line, model_settings, more_samplers_on,
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text,
                           start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
@@ -320,6 +320,10 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
     cfg["items"] = start_items(file_engine, cli_engine,
                                grammar_entry(a.grammar, sys.argv[1:], used_argv), a.debug) if pack and not a.mock_engine else []
     cfg["items"] = with_spec(cfg["items"], cfg.get("spec"))
+    # (Lapilli, v0.13, the configurator's list of what the engine runs with) the flags each source gave; the page's context
+    # (added to the command line's words by page_settings_for) and image input are told apart by their page settings
+    cfg["engine_from"] = {"config": [g[0] for g in engine_groups(file_engine) if g[0].startswith("--")],
+                          "command line": [g[0] for g in engine_groups(cli_engine) if g[0].startswith("--")]}
     if a.alias and not pack:
         cfg["model_name"] = a.alias
     if not cfg.get("model_name") and a.model:
@@ -497,6 +501,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
     svc.page_settings = cfg.get("page_settings")      # (Lapilli) what the page's Engine settings show and change
+    svc.engine_from = cfg.get("engine_from") or {}    # (v0.13) which source gave each engine flag (Service.engine_running)
     # (Lapilli, v0.13) the answers' defaults by origin (Service.apply_answer_defaults): the model file's, the launch's, the
     # page's kept ones
     svc.sampling_file = sampling_file if not a.mock_engine else {}

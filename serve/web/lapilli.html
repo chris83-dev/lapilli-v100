@@ -506,6 +506,13 @@
         </div>
         <div class="bascule-ligne"><span data-fr-texte="Lecture des images">Image input<br><span class="doux petit" id="m-vision-note"></span></span>
           <button class="bascule" id="m-vision" type="button" role="switch" aria-checked="false" aria-label="Image input" data-fr-aria-label="Lecture des images"></button></div>
+        <details class="avance" id="m-roule" hidden>
+          <summary><span data-fr="Ce avec quoi le moteur tourne">What the engine runs with</span><svg class="ic ic--p chevron"><use href="web/lapilli-icons.svg#i-chevron"/></svg></summary>
+          <div class="avance__corps">
+            <p class="doux petit" data-fr="Chaque réglage du moteur en service, et d&#x27;où il vient.">Each setting of the running engine, and where it comes from.</p>
+            <dl class="roule" id="m-roule-liste"></dl>
+          </div>
+        </details>
         <div class="carte__pied">
           <button class="btn btn--accent btn--petit" id="m-appliquer" type="button" disabled data-fr="Appliquer et relancer">Apply and restart</button>
           <div class="etat-moteur" id="m-etat-boite" hidden>

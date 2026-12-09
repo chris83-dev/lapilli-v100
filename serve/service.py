@@ -185,6 +185,7 @@ class Service:
         self.sampling_launch: dict = {}
         self.reasoning_launch: dict = {}
         self.page_defaults: dict = {}
+        self.engine_from: dict = {}                      # (v0.13) {"config": [flags], "command line": [flags]} (the server)
         self.fifo = threading.Lock()
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}
@@ -720,6 +721,38 @@ class Service:
         print(f"[server] answer defaults: {', '.join(f'{k}={v}' for k, v in new.items()) or 'none from the page'}", flush=True)
         return {"status": "ok", "defaults": self.answer_defaults()}
 
+    def engine_running(self) -> list | None:
+        """(v0.13, the configurator's "What the engine runs with") each flag the engine was started with, its value and where it
+        comes from: the config file, the command line, this page (the context and the image input), the default the server
+        picked for them, the engine's own choice of cards, or the server itself (the model file's path, its own switches)."""
+        from serve.config import engine_groups
+        spawn = getattr(self.engine, "spawn", None)
+        if not spawn:
+            return None
+        ps, given = self.page_settings or {}, self.engine_from or {}
+        page_sources = {"--max-context": ps.get("context_source"), "--vision": ps.get("vision_source")}
+        out = []
+        for g in engine_groups(list(spawn[1])):
+            flag = g[0].split("=", 1)[0]
+            if not flag.startswith("--"):
+                continue
+            value = " ".join(g[1:]) if len(g) > 1 else (g[0].split("=", 1)[1] if "=" in g[0] else "")
+            src = page_sources.get(flag)
+            if src in ("page", "default"):
+                source = src
+            elif src in ("command line", "slots"):
+                source = "command line"
+            elif flag in given.get("command line", ()):
+                source = "command line"
+            elif flag in given.get("config", ()):
+                source = "config"
+            elif flag in ("--gpu", "--gpu-mode", "--gpu-share"):
+                source = "engine"
+            else:
+                source = "server"
+            out.append({"flag": flag, "value": value, "source": source})
+        return out
+
     # ---- (Lapilli) the Engine settings of the server's own page ----
     def engine_settings(self) -> dict:
         """GET /api/engine-settings: the context and image input this model runs with, what the page may offer, where
@@ -739,8 +772,8 @@ class Service:
                 "vision": {"value": "on" if self.vision is not None else "off", "available": bool(ps.get("vision_available")),
                            "source": ps.get("vision_source")},
                 "loaded": self.loaded(), "queued": queued, "state": state,
-                # (v0.13) the answers' defaults, changed without a restart (set_answer_defaults)
-                "defaults": self.answer_defaults() if ps.get("path") else None}
+                # (v0.13) the answers' defaults, changed without a restart (set_answer_defaults); what the engine runs with
+                "defaults": self.answer_defaults() if ps.get("path") else None, "running": self.engine_running()}
 
     def request_engine_settings(self, context=None, vision=None) -> dict:
         """POST /api/engine-settings: queue a new context and/or image input. Applied by restarting the engine once

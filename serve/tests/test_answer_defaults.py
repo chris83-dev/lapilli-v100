@@ -109,6 +109,28 @@ class Order(unittest.TestCase):
             svc.set_answer_defaults({"temperature": 0.5})
 
 
+class Running(unittest.TestCase):
+    def test_each_flag_says_where_it_comes_from(self):
+        tok = ByteTokenizer()
+        eng = SpawnEngine(tok, ["--model", "m.basalt", "--max-context", "32768", "--vision", "--kv", "int8", "--gpu", "0",
+                                "--spec", "4", "--grammar", "on"])
+        svc = Service(eng, tok, ChatTemplate.from_file(TEMPLATE))
+        svc.page_settings = {"path": "x", "context_source": "page", "vision_source": "default"}
+        svc.engine_from = {"config": ["--kv", "--spec"], "command line": ["--spec", "--max-context"]}
+        got = [(r["flag"], r["value"], r["source"]) for r in svc.engine_running()]
+        self.assertEqual(got, [("--model", "m.basalt", "server"), ("--max-context", "32768", "page"), ("--vision", "", "default"),
+                               ("--kv", "int8", "config"), ("--gpu", "0", "engine"), ("--spec", "4", "command line"),
+                               ("--grammar", "on", "server")])
+        svc.page_settings["context_source"] = "command line"
+        self.assertEqual(svc.engine_running()[1]["source"], "command line")
+
+    def test_without_an_engine_command_there_is_no_list(self):
+        tok = ByteTokenizer()
+        from serve.engine.mock import MockEngine
+        svc = Service(MockEngine(tok, "Hi."), tok, ChatTemplate.from_file(TEMPLATE))
+        self.assertIsNone(svc.engine_running())
+
+
 class Route(Applied):
     """Over HTTP, beside the context and the image input (the same server as test_engine_settings.Applied)."""
 

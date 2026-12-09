@@ -500,6 +500,20 @@ div.outil__cle { margin: 0 0 6px; }
 .defaut__corps .entree { flex: 1 1 auto; min-width: 0; font-variant-numeric: tabular-nums; }
 .defaut__corps .btn--icone { flex: 0 0 auto; }
 .defaut__note { margin: 0; }
+/* (v0.13) What the engine runs with: one line per flag, its value (paths wrap anywhere) and where it comes from */
+.roule { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr) max-content; gap: 6px 14px; margin: 0;
+         font-size: 12.5px; align-items: baseline; }
+.roule__ligne, .roule dd { display: contents; }     /* a line's flag, value and origin: three cells of the list's grid */
+.roule dt { font-family: var(--police-mono); color: var(--encre-2); white-space: nowrap; }
+.roule__valeur { font-family: var(--police-mono); color: var(--encre); overflow-wrap: anywhere; min-width: 0; }
+.roule .defaut__source { text-align: right; }
+@media (max-width: 560px) {                      /* a line of its own: the flag and its origin, the value under them */
+  .roule { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
+  .roule__ligne { display: grid; grid-template-columns: minmax(0, 1fr) max-content; gap: 2px 10px; align-items: baseline; }
+  .roule dt { grid-column: 1; grid-row: 1; }
+  .roule .defaut__source { grid-column: 2; grid-row: 1; }
+  .roule__valeur { grid-column: 1 / -1; grid-row: 2; }
+}
 .etat-moteur > span { min-width: 0; padding: 5px 0; overflow-wrap: anywhere; }
 .etat-moteur > .ic { width: 16px; height: 16px; margin-top: 6px; }
 .etat-moteur[data-genre] { padding: 0 2px 0 10px; border-radius: 10px; }

@@ -754,6 +754,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the largest request body the server reads, in MiB; a bigger one gets a 413 (default 256)")
     ap.add_argument("--debug", action="store_true",
                     help="log one line per request and the raw model text after each reply, and the engine's decode-gap warnings (--gap-warnings)")
+    ap.add_argument("--update-check", action=argparse.BooleanOptionalAction, default=True,
+                    help="(Lapilli) once a day, ask GitHub whether a newer Lapilli is published, and say so on the "
+                         "page; nothing is downloaded or installed (--no-update-check: never ask)")
     ap.add_argument("--request-lines", action="store_true",
                     help="echo the engine's per-request summary on stdout, for a supervisor that only sees this output")
     ap.add_argument("--lazy", action="store_true", help="start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays")

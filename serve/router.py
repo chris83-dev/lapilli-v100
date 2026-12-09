@@ -277,7 +277,9 @@ class Router:
         mf = getattr(self, "models_folder", None)
         pc = getattr(self, "page_conversations", None)
         pg = getattr(self, "page_gallery", None)
+        uc = getattr(self, "update_check", None)       # (Lapilli) a newer Lapilli published? (serve/update_check.py)
         return {**({"images": im.summary()} if im is not None else {}), **({"models_rev": mf.rev} if mf is not None else {}),
+                **({"update": uc.view()} if uc is not None else {}),
                 **({"conversations": pc.view()} if pc is not None else {}), **({"galerie": pg.view()} if pg is not None else {})}
 
     def swap_status(self) -> dict | None:

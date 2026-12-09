@@ -872,6 +872,7 @@ function dessinerApropos(m) {
     // (v0.7) the engine's name for the pack's format, unless it has none: "unknown" said nothing (the DeepSeek pack, IQ2_XXS)
     [tr("Model", "Modèle"), nomModele ? `${nomModele}${eng.quant && !/^unknown$/i.test(eng.quant) ? ` · ${eng.quant}` : ""}` : lecture],
     [tr("Engine", "Moteur"), tr(`Lapilli${eng.lapilli ? ` ${eng.lapilli}` : ""}, based on Basalt ${eng.version || eng.engine || ""}`, `Lapilli${eng.lapilli ? ` ${eng.lapilli}` : ""}, basé sur Basalt ${eng.version || eng.engine || ""}`).trim()],
+    [tr("Updates", "Mises à jour"), Version.ligne(m.update)],
     [tr("Context", "Contexte"), eng.max_context ? tr(`${nf(eng.max_context)} tokens`, `${nf(eng.max_context)}\u00a0jetons`) : null],
     ["Images", !santeLue ? lecture : sante.images ? tr("supported (vision on)", "prises en charge (vision activée)") : tr("no (vision off)", "non (vision désactivée)")],
     [tr("Context memory", "Mémoire du contexte"), kv ? tr(`${kv}, ${eng.kv_resident ? `${nf(eng.kv_resident)} positions per layer on the GPUs, the rest in RAM` : "all on the GPUs"}`, `${kv}, ${eng.kv_resident ? `${nf(eng.kv_resident)} positions par couche sur les cartes, le reste en RAM` : "tout sur les cartes"}`) : null],
@@ -901,8 +902,45 @@ document.addEventListener("click", (e) => {
   if (b) copier(b.dataset.copier, b);
 });
 
+// ------------------------------------------------------------------ a newer Lapilli (v0.13)
+// The server asks GitHub once a day (serve/update_check.py ; /metrics "update"). A newer version: a notice with its release
+// notes, shown once no response is being written; closed by its cross or by its button, it comes back only for a yet newer
+// version (remembered in this browser). Updating stays the user's own step: nothing is downloaded or installed here.
+const Version = (() => {
+  let avis = null;
+  const court = (tag) => String(tag || "").replace(/^v?(\d+\.\d+\.\d+).*$/, "$1");   // "0.13.0", as About's "Lapilli 0.12.0"
+  function mesure(u) {
+    if (!u || !u.enabled || u.newer !== true || !u.latest) return;
+    const tag = u.latest;
+    if (memoire.lire("version-fermee", null) === tag || (avis && avis.isConnected) || enCours || compactage) return;
+    const fermer = () => memoire.ecrire("version-fermee", tag);
+    avis = annonce("info", tr(`Lapilli ${court(tag)} is available`, `Lapilli ${court(tag)} est disponible`),
+      tr(`You have ${court(u.current)}. To update, follow the release notes.`,
+         `Tu as la ${court(u.current)}. Pour mettre à jour, suis les notes de version.`),
+      0, {libelle: tr("Release notes", "Notes de version"), faire: () => { fermer(); window.open(u.url, "_blank", "noopener,noreferrer"); }});
+    avis.querySelector(".annonce__actions .btn--icone").addEventListener("click", fermer);
+  }
+  // About: what the check knows, never "up to date" without an answer from GitHub
+  function ligne(u) {
+    if (!u) return null;
+    if (!u.enabled) return tr("not checked (--no-update-check)", "pas vérifiées (--no-update-check)");
+    if (u.newer === true) {
+      const j = u.published ? jourDe(Date.parse(u.published)) : "";       // "Today", "Yesterday", or a date
+      const date = /^\d/.test(j) ? tr(j, `le ${j}`) : j.toLowerCase();
+      return tr(`${court(u.latest)} available${j ? `, published ${date}` : ""}`, `${court(u.latest)} disponible${j ? `, publiée ${date}` : ""}`);
+    }
+    if (u.newer === false) {
+      const t = u.checked * 1000, aujourdhui = debutJour(t) === debutJour(Date.now());
+      return tr(`up to date (checked ${quand(t)})`, `à jour (vérifié ${aujourdhui ? "à " : ""}${quand(t)})`);
+    }
+    return u.failed ? tr("not checked yet (GitHub out of reach)", "pas encore vérifiées (GitHub injoignable)") : tr("not checked yet", "pas encore vérifiées");
+  }
+  return {mesure, ligne};
+})();
+
 function dessinerMesures(m) {
   dessinerPastille(m);
+  Version.mesure(m.update);
   Partage.mesures(m.conversations);                 // (Lapilli) the conversations kept by the server, or not
   Partage.dessiner();
   // the Experts tab: only for a model whose server says where its experts are (a mixture of experts)

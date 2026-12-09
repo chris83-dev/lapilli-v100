@@ -717,6 +717,11 @@ def main() -> int:
                          for m, _, file_engine, cli_engine in settings])
     router = Router([], shared=shared, registry=registry)
     router.lenient = not a.config                    # (Lapilli) one model named on the command line: see Router.lenient
+    # (Lapilli) a newer Lapilli published? Asked once a day (serve/update_check.py); never with the scripted engine (tests)
+    from serve import LAPILLI_VERSION
+    from serve.update_check import UpdateCheck
+    router.update_check = UpdateCheck(bool(getattr(a, "update_check", True)) and not getattr(a, "mock_engine", False),
+                                      LAPILLI_VERSION)
     # (Lapilli) the packs of the models catalog the model folder holds (serve/models_install.py), served after the models the
     # user lists, with their measured settings, once those are registered (register()); About > Models downloads the others.
     # Neither an install nor a Remove until then (ModelsFolder.starting): the registration reads the folder.
@@ -757,6 +762,7 @@ def main() -> int:
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
     print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
                  + (" api-key=on" if shared.api_key else "")), flush=True)
+    router.update_check.start()                      # (Lapilli) its first question a minute from now, then once a day
     if a.host not in LOOPBACK_NAMES:
         # reachable from other devices: print the addresses
         ips = lan_addresses()

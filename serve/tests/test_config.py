@@ -511,6 +511,20 @@ class SlotContext(unittest.TestCase):
         (_, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "slot-full-context": True}]})])
         self.assertIn("--slot-full-context", file_words)
 
+    def test_update_check_setting(self):
+        """(Lapilli) On by default, a server option and never an engine word; --no-update-check or "update-check": false in
+        the file's "server" section turn it off, and the command line wins."""
+        a, _, file_words, cli_words = parse([])
+        self.assertTrue(a.update_check)
+        self.assertNotIn("--update-check", file_words + cli_words)
+        self.assertFalse(parse(["--no-update-check"])[0].update_check)
+        self.assertFalse(parse([], {"server": {"update-check": False}})[0].update_check)
+        self.assertTrue(parse([], {"server": {"update-check": True}})[0].update_check)
+        self.assertTrue(parse(["--update-check"], {"server": {"update-check": False}})[0].update_check)
+        for bad in ("no", 0, None):
+            with self.subTest(config=bad), self.assertRaisesRegex(ValueError, "update-check"):
+                parse([], {"server": {"update-check": bad}})
+
     def test_kv_pool_setting(self):
         """On by default (no engine word); --no-kv-pool or "kv-pool": false asks the engine for --kv-pool off, and the
         context stays per slot as given; the engine refuses it with one slot."""
@@ -574,9 +588,10 @@ class EveryOption(unittest.TestCase):
     def test_every_server_option_by_both_paths(self):
         ap = build_parser()
         for name, act in server_options(ap).items():
-            # grammar, prefill-assistant and kv-pool are on by default: their no- forms differ (test_grammar,
-            # test_prefill_assistant, test_kv_pool_setting)
-            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "prefill-assistant", "kv-pool", "no-kv-pool"):
+            # grammar, prefill-assistant, kv-pool and update-check are on by default: their no- forms differ (test_grammar,
+            # test_prefill_assistant, test_kv_pool_setting, test_update_check_setting)
+            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "prefill-assistant", "kv-pool", "no-kv-pool",
+                        "update-check"):
                 continue
             v = "localhost" if name == "host" else self.sample(act)
             if isinstance(act, argparse._AppendAction):

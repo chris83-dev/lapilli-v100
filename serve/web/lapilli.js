@@ -272,6 +272,7 @@ function resumeMoteur(o) {
   const morceaux = [];
   if (o.context) morceaux.push(tr(`context ${nf(o.context)}\u00a0tokens`, `contexte de ${nf(o.context)}\u00a0jetons`));
   if (o.vision) morceaux.push(tr(`image input ${o.vision}`, `lecture des images ${o.vision === "on" ? "activée" : o.vision === "off" ? "désactivée" : o.vision}`));
+  if (o.drafts) morceaux.push(tr(`drafts ${o.drafts}`, `brouillons ${o.drafts === "on" ? "activés" : o.drafts === "off" ? "désactivés" : o.drafts}`));
   const t = morceaux.join(", ");
   return t.charAt(0).toUpperCase() + t.slice(1);
 }
@@ -300,9 +301,10 @@ function dessinerReglagesMoteur() {
   ligneContexte();                                 // the drawer's link to this card follows it
   if (carte.hidden) return;
   dessinerRoule(m.running);
-  const c = m.context || {}, v = m.vision || {}, st = m.state || {};
+  const c = m.context || {}, v = m.vision || {}, b = m.drafts || {}, st = m.state || {};
   const occupeM = st.status === "pending" || st.status === "applying";
-  const voulu = {context: (choixMoteur && choixMoteur.context) || c.value, vision: (choixMoteur && choixMoteur.vision) || v.value};
+  const voulu = {context: (choixMoteur && choixMoteur.context) || c.value, vision: (choixMoteur && choixMoteur.vision) || v.value,
+                 drafts: (choixMoteur && choixMoteur.drafts) || b.value};
   // the lengths: the model's own steps, the default one named; a length kept from before stays in its place
   const choix = [...(c.choices || [])];
   if (c.value && !choix.includes(c.value)) choix.push(c.value);
@@ -336,7 +338,19 @@ function dessinerReglagesMoteur() {
   else if (v.source === "command line") phraseDrapeaux($("m-vision-note"), tr("Set on the server's command line (", "Ce réglage vient de la ligne de commande du serveur ("), "--vision", tr("): change it there.", ")\u00a0: change-le là-bas."));
   else $("m-vision-note").textContent = v.value === "on" ? tr(`Images can be attached in the chat: ${encodeur}`, `Tu peux joindre des images dans la discussion\u00a0: ${encodeur}`)
     : tr(`Images cannot be attached in the chat. Turned on, ${encodeur}`, `Tu ne peux pas joindre d'images dans la discussion. Une fois la lecture des images activée, ${encodeur}`);
-  const change = (voulu.context !== c.value && !parLigne) || (voulu.vision !== v.value && v.available && v.source !== "command line");
+  // (v0.13) the drafts: rule "C", the same answers with or without them; off writes one token at a time
+  const bb = $("m-brouillon");
+  const brouillonLibre = !!b.available && b.source !== "command line";
+  bb.setAttribute("aria-checked", String(!!b.available && voulu.drafts === "on"));
+  bb.disabled = !brouillonLibre || occupeM;
+  if (!b.available) $("m-brouillon-note").textContent = tr("This model writes one token at a time (no drafter).", "Ce modèle écrit un jeton à la fois (pas de brouillon).");
+  else if (b.source === "command line") phraseDrapeaux($("m-brouillon-note"), tr("Set on the server's command line or in its config file (", "Ce réglage vient de la ligne de commande ou du fichier de config du serveur ("), "--spec", tr("): change it there.", ")\u00a0: change-le là-bas."));
+  else $("m-brouillon-note").textContent = b.value === "on"
+    ? tr(`The model drafts several tokens at a time${b.window ? ` (up to ${nf(b.window)})` : ""} and keeps the ones it would have written: the answers are the same as without, only faster.`,
+         `Le modèle prépare plusieurs jetons à la fois${b.window ? ` (jusqu'à ${nf(b.window)})` : ""} et garde ceux qu'il aurait écrits\u00a0: les réponses sont les mêmes que sans, seulement plus rapides.`)
+    : tr("The model writes one token at a time: the same answers, written more slowly.", "Le modèle écrit un jeton à la fois\u00a0: les mêmes réponses, écrites plus lentement.");
+  const change = (voulu.context !== c.value && !parLigne) || (voulu.vision !== v.value && v.available && v.source !== "command line") ||
+    (voulu.drafts !== b.value && brouillonLibre);
   $("m-appliquer").disabled = !change || occupeM;
   // the state line: a reading problem, the change in progress, its result (closable), a refusal, or a choice not applied yet
   const marque = `${st.status}:${st.at || 0}`;
@@ -394,10 +408,16 @@ $("m-vision").onclick = () => {
   const actuel = (choixMoteur && choixMoteur.vision) || v.value;
   nouveauChoix({vision: actuel === "on" ? "off" : "on"});
 };
+$("m-brouillon").onclick = () => {
+  const b = (reglagesMoteur && reglagesMoteur.drafts) || {};
+  const actuel = (choixMoteur && choixMoteur.drafts) || b.value;
+  nouveauChoix({drafts: actuel === "on" ? "off" : "on"});
+};
 $("m-appliquer").onclick = async () => {
-  const m = reglagesMoteur || {}, c = m.context || {}, v = m.vision || {}, corps = {};
+  const m = reglagesMoteur || {}, c = m.context || {}, v = m.vision || {}, b = m.drafts || {}, corps = {};
   if (choixMoteur && choixMoteur.context && choixMoteur.context !== c.value) corps.context = choixMoteur.context;
   if (choixMoteur && choixMoteur.vision && choixMoteur.vision !== v.value) corps.vision = choixMoteur.vision;
+  if (choixMoteur && choixMoteur.drafts && choixMoteur.drafts !== b.value) corps.drafts = choixMoteur.drafts;
   if (!Object.keys(corps).length) return;
   $("m-appliquer").disabled = true;
   try {
@@ -1033,7 +1053,7 @@ function dessinerApropos(m) {
     ["Images", !santeLue ? lecture : sante.images ? tr("supported (vision on)", "prises en charge (vision activée)") : tr("no (vision off)", "non (vision désactivée)")],
     [tr("Context memory", "Mémoire du contexte"), kv ? tr(`${kv}, ${eng.kv_resident ? `${nf(eng.kv_resident)} positions per layer on the GPUs, the rest in RAM` : "all on the GPUs"}`, `${kv}, ${eng.kv_resident ? `${nf(eng.kv_resident)} positions par couche sur les cartes, le reste en RAM` : "tout sur les cartes"}`) : null],
     [tr("Experts on the GPUs", "Experts sur les cartes"), surCartes ? tr(`${nf(surCartes)}${tousExperts ? ` of ${nf(tousExperts)}` : ""} (${go(octetsCartes)} GB)`, `${nf(surCartes)}${tousExperts ? ` sur ${nf(tousExperts)}` : ""} (${go(octetsCartes)}\u00a0Go)`) : null],
-    [tr("MTP drafts", "Brouillons MTP"), eng.spec ? tr("enabled", "activés") : null],
+    [tr("Drafts", "Brouillons"), eng.spec ? tr(`on, drafts of up to ${nf(eng.spec)} tokens`, `activés, brouillons de ${nf(eng.spec)}\u00a0jetons au plus`) : null],
   ]);
   const cartes = (st.gpus || []).map((g) => g.name).filter(Boolean);
   const memes = cartes.length > 1 && cartes.every((n) => n === cartes[0]);

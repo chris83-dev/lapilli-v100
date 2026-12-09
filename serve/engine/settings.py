@@ -8,7 +8,11 @@ the server follows what it serves rather than passing these flags.
 (v0.13, the model configurator) The same file keeps the page's DEFAULTS for the answers, for every client of this server:
 the sampling (temperature, top-p, top-k, min-p, penalties) and the reasoning (effort, budget). They apply to the next request
 without a restart; a request's own value still wins, and so do the command line and --config (the page cannot change
-those). DEFAULT_KEYS, check_default."""
+those). DEFAULT_KEYS, check_default.
+
+(v0.13) And the drafts: a model with a drafter writes several tokens at a time; the page can turn that off (`--spec 0`), applied
+by a restart like the context. Rule "C": the drafts never change an answer, only its speed; off frees the drafter's memory
+for nothing else and writes slower, so on stays the default."""
 import json
 import os
 from pathlib import Path
@@ -28,6 +32,7 @@ BUDGET_MAX = 1 << 24
 DEFAULT_CONTEXT = 65536
 MIN_CONTEXT = 4096
 VISION_FLAG = "--vision"       # the engine's flag for the in-engine encoder (`--vision dynamic` at the server)
+SPEC_FLAG = "--spec"           # (v0.13) the engine's draft window; 0 runs without the drafter
 
 
 def load(path) -> dict:
@@ -44,6 +49,8 @@ def load(path) -> dict:
         out["max_context"] = n
     if data.get("vision") in ("on", "off"):
         out["vision"] = data["vision"]
+    if data.get("drafts") in ("on", "off"):
+        out["drafts"] = data["drafts"]
     d = data.get("defaults")
     if isinstance(d, dict):                    # (v0.13) each by its rule; one it does not know or cannot accept is dropped
         kept = {}
@@ -84,7 +91,7 @@ def save(path, data: dict) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps({k: data[k] for k in ("max_context", "vision", "defaults") if data.get(k) not in (None, {})},
+    tmp.write_text(json.dumps({k: data[k] for k in ("max_context", "vision", "drafts", "defaults") if data.get(k) not in (None, {})},
                               indent=1) + "\n", encoding="utf-8")
     os.replace(tmp, p)
 
@@ -145,6 +152,34 @@ def with_vision(args: list[str], on: bool) -> list[str]:
     """The engine arguments with the in-engine image encoder on (one bare --vision) or off (none)."""
     out = [w for w in args if w != VISION_FLAG]
     return out + [VISION_FLAG] if on else out
+
+
+def with_drafts(args: list[str], on: bool) -> list[str]:
+    """(v0.13) The engine arguments without any --spec, plus `--spec 0` when the drafts are off (on: the engine's own window)."""
+    out, i = [], 0
+    while i < len(args):
+        w = args[i]
+        if w == SPEC_FLAG:
+            i += 2
+            continue
+        if not w.startswith(SPEC_FLAG + "="):
+            out.append(w)
+        i += 1
+    return out if on else out + [SPEC_FLAG, "0"]
+
+
+def spec_of(args: list[str]) -> int | None:
+    """(v0.13) The --spec the engine arguments give (the last one), None when none does or it is not a number."""
+    n = None
+    for i, w in enumerate(args):
+        if w == SPEC_FLAG and i + 1 < len(args):
+            n = args[i + 1]
+        elif w.startswith(SPEC_FLAG + "="):
+            n = w.split("=", 1)[1]
+    try:
+        return int(n) if n is not None else None
+    except ValueError:
+        return None
 
 
 def context_of(args: list[str]) -> int | None:

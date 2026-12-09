@@ -263,8 +263,18 @@ def page_settings_for(a, file_engine: list[str], cli_engine: list[str]) -> tuple
         vision_source = "page" if want else "default"
     else:
         vision_source = "command line"
+    # (v0.13) the drafts: --spec on the command line or in --config wins; the page keeps only "off" (adds --spec 0) or "on"
+    drafts_kept = None
+    if page.flag_given(file_engine + cli_engine, page.SPEC_FLAG):
+        drafts_source = "command line"
+    else:
+        drafts_kept = saved.get("drafts")
+        drafts_source = "page" if drafts_kept else "default"
+        if drafts_kept == "off":
+            cli_engine += [page.SPEC_FLAG, "0"]
     return mode, {"path": str(store), "native_context": native, "context_source": context_source,
                   "vision_source": vision_source, "vision_available": has_projector,
+                  "drafts_source": drafts_source, "drafts_kept": drafts_kept,
                   "defaults": saved.get("defaults") or {}}          # (v0.13) the page's kept answer defaults
 
 
@@ -309,6 +319,8 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                 lines.append(f"[server] warning: {plan['warning']}")
             cfg["gpu"] = plan["devices"]
             cfg["spec"] = plan.get("spec")
+            if cfg.get("page_settings") is not None:   # (v0.13) the draft window the engine plans: > 0 = a drafter
+                cfg["page_settings"]["drafts_window"] = plan.get("spec")
             cfg["gpu_smi"] = [c.get("smi", -1) for c in plan.get("cards") or []]
             if "pool_plans" not in cfg:
                 cfg["args"] += ["--gpu", ",".join(str(i) for i in range(len(plan.get("cards") or [])))]

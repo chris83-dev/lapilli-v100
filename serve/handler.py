@@ -888,18 +888,19 @@ def make_handler(target: Service | Router):
                                          shown.cost_cache_write_per_million, shown.cost_cache_hit_per_million)
                     self._json(200, {"status": "ok", "changed": list(updates), "totals": totals})
                     return
-                if path == "/api/engine-settings":       # (Lapilli) a new context and/or image input, by a restart
+                if path == "/api/engine-settings":       # (Lapilli) a new context, image input or drafts, by a restart
                     if not self._own_page("engine settings can be changed"):
                         return
                     shown = router.shown()
                     # (v0.13) the answers' defaults: applied at once, no restart (200); with a context or image input too,
                     # those are queued as before (202)
                     out = shown.set_answer_defaults(req.get("defaults")) if req.get("defaults") is not None else {}
-                    if out and req.get("context") is None and req.get("vision") is None:
+                    if out and req.get("context") is None and req.get("vision") is None and req.get("drafts") is None:
                         self._json(200, out)
                         return
                     self._json(202, {**out, **shown.request_engine_settings(context=req.get("context"),
-                                                                            vision=req.get("vision"))})
+                                                                            vision=req.get("vision"),
+                                                                            drafts=req.get("drafts"))})
                     return
                 if path == "/api/totals-reset":
                     shown = router.shown()

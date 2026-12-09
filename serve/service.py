@@ -730,7 +730,8 @@ class Service:
         if not spawn:
             return None
         ps, given = self.page_settings or {}, self.engine_from or {}
-        page_sources = {"--max-context": ps.get("context_source"), "--vision": ps.get("vision_source")}
+        page_sources = {"--max-context": ps.get("context_source"), "--vision": ps.get("vision_source"),
+                        "--spec": ps.get("drafts_source")}
         out = []
         for g in engine_groups(list(spawn[1])):
             flag = g[0].split("=", 1)[0]
@@ -771,11 +772,30 @@ class Service:
                             "choices": page.context_choices(native), "source": ps.get("context_source")},
                 "vision": {"value": "on" if self.vision is not None else "off", "available": bool(ps.get("vision_available")),
                            "source": ps.get("vision_source")},
+                # (v0.13) the drafts: on, or off (--spec 0); the window the engine runs (its INFO spec=, else its plan's)
+                "drafts": {"value": "off" if page.spec_of(list(spawn[1]) if spawn else []) == 0 else "on",
+                           "window": self._draft_window(), "available": self._drafts_available(),
+                           "source": ps.get("drafts_source")},
                 "loaded": self.loaded(), "queued": queued, "state": state,
                 # (v0.13) the answers' defaults, changed without a restart (set_answer_defaults); what the engine runs with
                 "defaults": self.answer_defaults() if ps.get("path") else None, "running": self.engine_running()}
 
-    def request_engine_settings(self, context=None, vision=None) -> dict:
+    def _draft_window(self) -> int | None:
+        """The draft window the engine runs: its own INFO spec= once loaded, else the plan's at start."""
+        try:
+            n = int((getattr(self.engine, "info", None) or {}).get("spec")) if self.loaded() else None
+        except (TypeError, ValueError):
+            n = None
+        return n if n is not None else (self.page_settings or {}).get("drafts_window")
+
+    def _drafts_available(self) -> bool:
+        """Whether this model has a drafter: the engine planned a window, or the page turned the drafts off (it offered that
+        only for a model that had one; the setting lives next to this very model file)."""
+        ps = self.page_settings or {}
+        w = ps.get("drafts_window")
+        return (isinstance(w, int) and w > 0) or ps.get("drafts_kept") == "off" or (self._draft_window() or 0) > 0
+
+    def request_engine_settings(self, context=None, vision=None, drafts=None) -> dict:
         """POST /api/engine-settings: queue a new context and/or image input. Applied by restarting the engine once
         the running requests have finished (new ones wait meanwhile, as for a resize), kept for the next start; a
         context the cards cannot hold goes back to the previous settings and says why. ValueError: refused."""
@@ -798,8 +818,16 @@ class Service:
             if vision == "on" and not ps.get("vision_available"):
                 raise ValueError("this model file carries no image projector")
             job["vision"] = vision
+        if drafts is not None:
+            if drafts not in ("on", "off"):
+                raise ValueError("drafts: on or off")
+            if ps.get("drafts_source") == "command line":
+                raise ValueError("the drafts are set on the server's command line or in its config file (--spec): change it there")
+            if not self._drafts_available():
+                raise ValueError("this model has no drafter")
+            job["drafts"] = drafts
         if not job:
-            raise ValueError("nothing to change: give context and/or vision")
+            raise ValueError("nothing to change: give context, vision and/or drafts")
         with self.vram_cv:
             self.settings_queued = job
             self.settings_state = {"status": "pending", "at": int(time.time()), **job}
@@ -865,6 +893,8 @@ class Service:
                 args = page.with_context(args, job["context"])
             if "vision" in job:
                 args = page.with_vision(args, job["vision"] == "on")
+            if "drafts" in job:
+                args = page.with_drafts(args, job["drafts"] == "on")
             was_loaded = self.loaded()
             what = ", ".join(f"{k} {v}" for k, v in job.items())
             print(f"[server] engine settings: {what}" + (" (restarting the engine)" if was_loaded else
@@ -918,6 +948,9 @@ class Service:
             if "vision" in job:
                 kept["vision"] = job["vision"]
                 ps["vision_source"] = "page"
+            if "drafts" in job:
+                kept["drafts"] = ps["drafts_kept"] = job["drafts"]
+                ps["drafts_source"] = "page"
             note = None
             try:
                 page.save(ps["path"], kept)

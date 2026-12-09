@@ -650,18 +650,18 @@ __global__ void __launch_bounds__(128) decode_wmma_kernel(const float* q_all, in
                 int64_t ce = cell0 + cell;
                 if (ce >= r.cap) ce -= r.cap;
                 const bool far_kv = kv_far(fr, ce);
-                const int64_t row = ce * n_kv + kvh;
+                // (Lapilli, v0.13) every cell through kv_head: with the KV pool (q8.cs) a position's cells sit side by side
                 if (i8) {
                     const KvInt8& c8 = far_kv ? fr.q8 : q8;
-                    const int2 kb = *reinterpret_cast<const int2*>(c8.k + row * HD + d8);
-                    f.k[u] = make_uint4((unsigned) kb.x, (unsigned) kb.y, c8.ks[row * (HD / 64) + d8 / 64], 0);
+                    const int2 kb = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.k, c8.cs, ce, n_kv, kvh, HD) + d8);
+                    f.k[u] = make_uint4((unsigned) kb.x, (unsigned) kb.y, kv_head((const uint16_t*) c8.ks, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64], 0);
                     if (with_v) {
-                        const int2 vb = *reinterpret_cast<const int2*>(c8.v + row * HD + d8);
-                        f.v[u] = make_uint4((unsigned) vb.x, (unsigned) vb.y, c8.vs[row * (HD / 64) + d8 / 64], 0);
+                        const int2 vb = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.v, c8.cs, ce, n_kv, kvh, HD) + d8);
+                        f.v[u] = make_uint4((unsigned) vb.x, (unsigned) vb.y, kv_head((const uint16_t*) c8.vs, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64], 0);
                     }
                 } else {
-                    f.k[u] = *reinterpret_cast<const uint4*>((far_kv ? (const __half*) fr.k : kc) + row * HD + d8);
-                    if (with_v) f.v[u] = *reinterpret_cast<const uint4*>((far_kv ? (const __half*) fr.v : vc) + row * HD + d8);
+                    f.k[u] = *reinterpret_cast<const uint4*>(kv_head(far_kv ? (const __half*) fr.k : kc, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
+                    if (with_v) f.v[u] = *reinterpret_cast<const uint4*>(kv_head(far_kv ? (const __half*) fr.v : vc, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
                 }
             }
         }
@@ -839,18 +839,18 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma2_kernel(const float* q_
                 int64_t ce = cell0 + cell;
                 if (ce >= r.cap) ce -= r.cap;
                 const bool far_kv = kv_far(fr, ce);
-                const int64_t row = ce * n_kv + kvh;
+                // (Lapilli, v0.13) every cell through kv_head: with the KV pool (q8.cs) a position's cells sit side by side
                 if (i8) {
                     const KvInt8& c8 = far_kv ? fr.q8 : q8;
                     const int8_t* src = v_too ? c8.v : c8.k;
                     const uint16_t* sc = v_too ? c8.vs : c8.ks;
-                    const int2 b = *reinterpret_cast<const int2*>(src + row * HD + d8);
-                    const uint4 w = make_uint4((unsigned) b.x, (unsigned) b.y, sc[row * (HD / 64) + d8 / 64], 0);
+                    const int2 b = *reinterpret_cast<const int2*>(kv_head(src, c8.cs, ce, n_kv, kvh, HD) + d8);
+                    const uint4 w = make_uint4((unsigned) b.x, (unsigned) b.y, kv_head(sc, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64], 0);
                     if (v_too) fv[u] = w;
                     else fk[u] = w;
                 } else {
                     const __half* src = v_too ? (far_kv ? (const __half*) fr.v : vc) : (far_kv ? (const __half*) fr.k : kc);
-                    const uint4 w = *reinterpret_cast<const uint4*>(src + row * HD + d8);
+                    const uint4 w = *reinterpret_cast<const uint4*>(kv_head(src, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
                     if (v_too) fv[u] = w;
                     else fk[u] = w;
                 }
@@ -1062,6 +1062,39 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma3_kernel(const float* q_
             const bool far_kv = cell0 >= fr.at;
             const int64_t row_t = ((far_kv ? cell0 - fr.at : cell0) + cell_t) * n_kv + kvh;
             const int64_t rstep = (int64_t) CSTEP * n_kv;
+            // (Lapilli, v0.13) with the KV pool (cs bytes from a cell to the next, a position's cells side by side) the same
+            // pieces, one cs stride CSTEP cells apart; without it (cs 0, the only case on a V100 under Windows) as before
+            const int64_t cs = far_kv ? (i8 ? fr.q8.cs : 0) : q8.cs;
+            if (cs) {
+                const int64_t cell = (far_kv ? cell0 - fr.at : cell0) + cell_t;
+                const int64_t bstep = (int64_t) CSTEP * cs;
+                if (i8) {
+                    const KvInt8& c8 = far_kv ? fr.q8 : q8;
+                    const char* src = (const char*) (kv_head((const int8_t*) (v_too ? c8.v : c8.k), cs, cell, n_kv, kvh, HD) + d8);
+                    const char* sc = (const char*) (kv_head((const uint16_t*) (v_too ? c8.vs : c8.ks), cs, cell, n_kv, kvh, HD / 64) + d8 / 64);
+#pragma unroll
+                    for (int u = 0; u < LPT; ++u) {
+                        uint4 w = make_uint4(0, 0, 0, 0);
+                        if (cell_t + CSTEP * u < lim) {
+                            const int2 b2 = *reinterpret_cast<const int2*>(src + u * bstep);
+                            w = make_uint4((unsigned) b2.x, (unsigned) b2.y, *reinterpret_cast<const uint16_t*>(sc + u * bstep), 0);
+                        }
+                        if (v_too) fv[u] = w;
+                        else fk[u] = w;
+                    }
+                } else {
+                    const char* src = (const char*) (kv_head(v_too ? (far_kv ? (const __half*) fr.v : vc) : (far_kv ? (const __half*) fr.k : kc),
+                                                             cs, cell, n_kv, kvh, HD) + d8);
+#pragma unroll
+                    for (int u = 0; u < LPT; ++u) {
+                        uint4 w = make_uint4(0, 0, 0, 0);
+                        if (cell_t + CSTEP * u < lim) w = *reinterpret_cast<const uint4*>(src + u * bstep);
+                        if (v_too) fv[u] = w;
+                        else fk[u] = w;
+                    }
+                }
+                return;
+            }
             if (i8) {
                 const KvInt8& c8 = far_kv ? fr.q8 : q8;
                 const int8_t* src = (v_too ? c8.v : c8.k) + row_t * HD + d8;
@@ -1097,18 +1130,18 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma3_kernel(const float* q_
                 int64_t ce = cell0 + cell;
                 if (ce >= r.cap) ce -= r.cap;
                 const bool far_kv = kv_far(fr, ce);
-                const int64_t row = ce * n_kv + kvh;
+                // (Lapilli, v0.13) every cell through kv_head: with the KV pool (q8.cs) a position's cells sit side by side
                 if (i8) {
                     const KvInt8& c8 = far_kv ? fr.q8 : q8;
                     const int8_t* src = v_too ? c8.v : c8.k;
                     const uint16_t* sc = v_too ? c8.vs : c8.ks;
-                    const int2 b = *reinterpret_cast<const int2*>(src + row * HD + d8);
-                    const uint4 w = make_uint4((unsigned) b.x, (unsigned) b.y, sc[row * (HD / 64) + d8 / 64], 0);
+                    const int2 b = *reinterpret_cast<const int2*>(kv_head(src, c8.cs, ce, n_kv, kvh, HD) + d8);
+                    const uint4 w = make_uint4((unsigned) b.x, (unsigned) b.y, kv_head(sc, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64], 0);
                     if (v_too) fv[u] = w;
                     else fk[u] = w;
                 } else {
                     const __half* src = v_too ? (far_kv ? (const __half*) fr.v : vc) : (far_kv ? (const __half*) fr.k : kc);
-                    const uint4 w = *reinterpret_cast<const uint4*>(src + row * HD + d8);
+                    const uint4 w = *reinterpret_cast<const uint4*>(kv_head(src, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
                     if (v_too) fv[u] = w;
                     else fk[u] = w;
                 }
@@ -1341,7 +1374,7 @@ __global__ void __launch_bounds__(128 * RG) decode_884_kernel(const float* q_all
     // NV consecutive values of a cell from dim d (one 64-dim scale group), as NV / 2 half2: the WMMA kernels' fp16 (int8:
     // code x scale rounded once); zero past the block's last cell
     struct Cell {
-        int64_t row;
+        int64_t ce;   // (Lapilli, v0.13) the cell, read through kv_head (with the KV pool a position's cells sit side by side)
         bool far_kv, ok;
     };
     const auto cell_of = [&](int64_t pos) {
@@ -1349,7 +1382,7 @@ __global__ void __launch_bounds__(128 * RG) decode_884_kernel(const float* q_all
         c.ok = pos < hi_max;
         int64_t ce = pos % r.cap;
         c.far_kv = kv_far(fr, ce);
-        c.row = ce * n_kv + kvh;
+        c.ce = ce;
         return c;
     };
     const auto values = [&](const Cell& c, bool v_side, int d, auto& out) {   // out: NV / 2 unsigned
@@ -1361,8 +1394,8 @@ __global__ void __launch_bounds__(128 * RG) decode_884_kernel(const float* q_all
         }
         if (i8) {
             const KvInt8& c8 = c.far_kv ? fr.q8 : q8;
-            const int8_t* src = (v_side ? c8.v : c8.k) + c.row * HD + d;
-            const __half sch = __ushort_as_half((v_side ? c8.vs : c8.ks)[c.row * (HD / 64) + d / 64]);
+            const int8_t* src = kv_head((const int8_t*) (v_side ? c8.v : c8.k), c8.cs, c.ce, n_kv, kvh, HD) + d;
+            const __half sch = __ushort_as_half(kv_head((const uint16_t*) (v_side ? c8.vs : c8.ks), c8.cs, c.ce, n_kv, kvh, HD / 64)[d / 64]);
             const __half2 sc2 = __halves2half2(sch, sch);
 #pragma unroll
             for (int u = 0; u < NV / 16; ++u) {
@@ -1377,8 +1410,8 @@ __global__ void __launch_bounds__(128 * RG) decode_884_kernel(const float* q_all
                 }
             }
         } else {
-            const __half* src = (v_side ? (c.far_kv ? (const __half*) fr.v : vc) : (c.far_kv ? (const __half*) fr.k : kc)) +
-                                c.row * HD + d;
+            const __half* src = kv_head(v_side ? (c.far_kv ? (const __half*) fr.v : vc) : (c.far_kv ? (const __half*) fr.k : kc),
+                                        c.far_kv ? 0 : q8.cs, c.ce, n_kv, kvh, HD) + d;
 #pragma unroll
             for (int u = 0; u < NV / 8; ++u) {
                 const uint4 w = *reinterpret_cast<const uint4*>(src + 8 * u);
@@ -1930,13 +1963,13 @@ __global__ void __launch_bounds__(WNW * 32, 1) prompt_wmma_kernel(const float* _
             if (ok) {
                 int64_t cell = c0 + r;
                 const bool fa = kv_far(far_kv, cell);
-                const int64_t row = cell * n_kv + kvh;
+                // (Lapilli, v0.13) every cell through kv_head: with the KV pool (q8.cs) a position's cells sit side by side
                 if (i8) {
                     const KvInt8& c8 = fa ? far_kv.q8 : q8;
-                    const int2 kb = *reinterpret_cast<const int2*>(c8.k + row * HD + c);
-                    const int2 vb = *reinterpret_cast<const int2*>(c8.v + row * HD + c);
-                    const __half ksh = __ushort_as_half(c8.ks[row * (HD / 64) + c / 64]);
-                    const __half vsh = __ushort_as_half(c8.vs[row * (HD / 64) + c / 64]);
+                    const int2 kb = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.k, c8.cs, cell, n_kv, kvh, HD) + c);
+                    const int2 vb = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.v, c8.cs, cell, n_kv, kvh, HD) + c);
+                    const __half ksh = __ushort_as_half(kv_head((const uint16_t*) c8.ks, c8.cs, cell, n_kv, kvh, HD / 64)[c / 64]);
+                    const __half vsh = __ushort_as_half(kv_head((const uint16_t*) c8.vs, c8.cs, cell, n_kv, kvh, HD / 64)[c / 64]);
                     const __half2 ks2 = __halves2half2(ksh, ksh), vs2 = __halves2half2(vsh, vsh);
                     __half2 h[4];
                     i8x4_to_half((unsigned) kb.x, h[0], h[1]);
@@ -1950,8 +1983,8 @@ __global__ void __launch_bounds__(WNW * 32, 1) prompt_wmma_kernel(const float* _
                     for (int e = 0; e < 4; ++e) h[e] = __hmul2(h[e], vs2);
                     vw = *reinterpret_cast<uint4*>(h);
                 } else {
-                    kw = *reinterpret_cast<const uint4*>((fa ? (const __half*) far_kv.k : kc) + row * HD + c);
-                    vw = *reinterpret_cast<const uint4*>((fa ? (const __half*) far_kv.v : vc) + row * HD + c);
+                    kw = *reinterpret_cast<const uint4*>(kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : q8.cs, cell, n_kv, kvh, HD) + c);
+                    vw = *reinterpret_cast<const uint4*>(kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : q8.cs, cell, n_kv, kvh, HD) + c);
                 }
             }
             *reinterpret_cast<uint4*>(&sm.k[r][c]) = kw;
@@ -2111,14 +2144,14 @@ __global__ void __launch_bounds__(W8NTH, 1) prompt_wmma8_kernel(const float* __r
             uint4 w = make_uint4(0, 0, 0, 0);
             if (cell < cells) {
                 const bool fa = kv_far(far_kv, cell);
-                const int64_t row = cell * n_kv + kvh;
+                // (Lapilli, v0.13) every cell through kv_head: with the KV pool (q8.cs) a position's cells sit side by side
                 if (I8) {
                     const KvInt8& c8 = fa ? far_kv.q8 : q8;
-                    const int2 b = *reinterpret_cast<const int2*>((v_too ? c8.v : c8.k) + row * HD + lane * 8);
-                    w = make_uint4((unsigned) b.x, (unsigned) b.y, (v_too ? c8.vs : c8.ks)[row * (HD / 64) + (lane >> 3)], 0);
+                    const int2 b = *reinterpret_cast<const int2*>(kv_head((const int8_t*) (v_too ? c8.v : c8.k), c8.cs, cell, n_kv, kvh, HD) + lane * 8);
+                    w = make_uint4((unsigned) b.x, (unsigned) b.y, kv_head((const uint16_t*) (v_too ? c8.vs : c8.ks), c8.cs, cell, n_kv, kvh, HD / 64)[lane >> 3], 0);
                 } else {
                     const __half* src = v_too ? (fa ? (const __half*) far_kv.v : vc) : (fa ? (const __half*) far_kv.k : kc);
-                    w = *reinterpret_cast<const uint4*>(src + row * HD + lane * 8);
+                    w = *reinterpret_cast<const uint4*>(kv_head(src, fa ? 0 : q8.cs, cell, n_kv, kvh, HD) + lane * 8);
                 }
             }
             if (v_too) fv[u] = w;

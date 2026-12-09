@@ -923,6 +923,22 @@ function dessinerMesures(m) {
 // a lone number (thousands separated by a space, a dot or a comma, decimals, a short unit); "2, 3, 5, 7" is not one
 const estNombre = (s) => /^[-+−~≈<>]?\s?(\d{1,3}([\s\u00a0\u202f.,]\d{3})+|\d+)([.,]\d+)?\s?(%|€|\$|°C|°|GB|MB|KB|GiB|MiB|ms|s|min|h|W|V|A|Hz|MHz|GHz|x|×|tokens(\/s)?|t\/s)?$/i.test(s);
 let rendu = null;
+// (v0.13) the code blocks are colored by highlight.js (BSD-3-Clause, web/highlight.min.js), only for a language the model names
+// and that highlight.js knows (never guessed), and only once the block is closed: while the model writes, the open block stays
+// plain. A block already colored is kept (the same text in the same language), so redrawing an answer recolors nothing.
+const COULEURS_MAX = 64;
+const couleurs = new Map();
+function colorer(texte, langue, ferme) {
+  const h = window.hljs;
+  if (!ferme || !h || !langue || !h.getLanguage(langue)) return null;
+  const cle = `${langue}\u0000${texte}`;
+  if (couleurs.has(cle)) return couleurs.get(cle);
+  let html = null;
+  try { html = h.highlight(texte, {language: langue, ignoreIllegals: true}).value; } catch (e) { html = null; }
+  if (couleurs.size >= COULEURS_MAX) couleurs.delete(couleurs.keys().next().value);
+  couleurs.set(cle, html);
+  return html;
+}
 function preparerMarked() {
   if (rendu || !window.marked) return rendu;
   const base = new marked.Renderer();
@@ -932,9 +948,13 @@ function preparerMarked() {
       html(t) { const x = esc(t.text || t.raw || ""); return t.block ? `<p>${x}</p>\n` : x; },   // no HTML from the model in the page
       code(t) {
         const langue = String(t.lang || "").trim().split(/\s+/)[0] || "text";
+        // closed: the fence that opened the block also ends it (marked keeps an unclosed block to the end of the text)
+        const ferme = !t.escaped && /^ {0,3}(`{3,}|~{3,})/.test(t.raw || "") && /\n\s*(`{3,}|~{3,})\s*$/.test(t.raw || "");
+        const couleur = colorer(t.text || "", langue, ferme);
+        const corps = couleur !== null ? `<code class="hljs">${couleur}</code>` : `<code>${t.escaped ? t.text || "" : esc(t.text || "")}</code>`;
         return `<div class="code-bloc"><div class="code-bloc__tete"><span>${esc(langue)}</span>` +
           `<button type="button" class="btn btn--icone" data-copier-code aria-label="${tr("Copy code", "Copier le code")}" title="${tr("Copy code", "Copier le code")}">${ic("copier")}</button></div>` +
-          `<pre><code>${t.escaped ? t.text || "" : esc(t.text || "")}</code></pre></div>\n`;
+          `<pre>${corps}</pre></div>\n`;
       },
       link(t) {
         const texte = this.parser.parseInline(t.tokens);

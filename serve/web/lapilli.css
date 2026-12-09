@@ -457,6 +457,26 @@ div.outil__cle { margin: 0 0 6px; }
 .code-bloc pre { margin: 0; padding: 14px 16px; overflow-x: auto; font: 400 13px/1.6 var(--police-mono); scrollbar-width: thin;
                  scrollbar-color: rgba(255, 255, 255, .2) transparent; }
 .code-bloc pre code { font: inherit; background: none; border: 0; padding: 0; color: inherit; white-space: pre; }
+/* (v0.13) code colored by highlight.js (lapilli.js, colorer) : one palette for the dark code blocks of both themes, warm like the
+   page (its orange for the keywords), each color readable on --code-fond (contrast 7:1 or more) */
+.code-bloc .hljs-keyword, .code-bloc .hljs-selector-tag, .code-bloc .hljs-meta .hljs-keyword { color: #fb923c; }
+.code-bloc .hljs-built_in, .code-bloc .hljs-type, .code-bloc .hljs-title.class_, .code-bloc .hljs-title.class_.inherited__ { color: #fcd38d; }
+.code-bloc .hljs-title.function_, .code-bloc .hljs-title { color: #93c5fd; }
+.code-bloc .hljs-string, .code-bloc .hljs-char.escape_ { color: #a7d7a0; }
+.code-bloc .hljs-regexp, .code-bloc .hljs-symbol, .code-bloc .hljs-bullet, .code-bloc .hljs-link { color: #7dd8cf; }
+.code-bloc .hljs-number, .code-bloc .hljs-literal { color: #c9b8fd; }
+.code-bloc .hljs-comment, .code-bloc .hljs-quote { color: #8f8980; font-style: italic; }
+.code-bloc .hljs-doctag, .code-bloc .hljs-meta, .code-bloc .hljs-meta .hljs-string { color: #d8b4fe; }
+.code-bloc .hljs-attr, .code-bloc .hljs-attribute, .code-bloc .hljs-property, .code-bloc .hljs-selector-attr,
+.code-bloc .hljs-selector-class, .code-bloc .hljs-selector-id, .code-bloc .hljs-selector-pseudo { color: #7dd3fc; }
+.code-bloc .hljs-tag, .code-bloc .hljs-name { color: #fdba74; }
+.code-bloc .hljs-variable, .code-bloc .hljs-template-variable { color: #f9b4b4; }
+.code-bloc .hljs-section { color: #fdba74; font-weight: 600; }
+.code-bloc .hljs-subst, .code-bloc .hljs-params, .code-bloc .hljs-operator, .code-bloc .hljs-punctuation { color: inherit; }
+.code-bloc .hljs-addition { color: #8ee6a6; background: rgba(34, 197, 94, .12); }
+.code-bloc .hljs-deletion { color: #fca5a5; background: rgba(239, 68, 68, .12); }
+.code-bloc .hljs-emphasis { font-style: italic; }
+.code-bloc .hljs-strong { font-weight: 700; }
 
 /* ------------------------------------------------------------------ cards, monitor */
 .carte { background: var(--surface); border: 1px solid var(--ligne); border-radius: var(--r-tg); box-shadow: var(--ombre-carte); padding: 20px;

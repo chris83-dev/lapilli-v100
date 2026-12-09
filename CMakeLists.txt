@@ -321,6 +321,10 @@ if(BUILD_TESTING)
   target_include_directories(gemma4_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(gemma4_kernels_parity PRIVATE gemma4_kernels kernels prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME gemma4_kernels_parity COMMAND gemma4_kernels_parity)
+  # (Lapilli, v0.13) the attention over a cache laid out as the KV pool lays it out: the V100's kernels read it
+  add_executable(gemma4_pool_parity src/models/gemma4/kernels/pool_parity.cpp)
+  target_link_libraries(gemma4_pool_parity PRIVATE gemma4_kernels kernels prefill_mxfp8 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME gemma4_pool_parity COMMAND gemma4_pool_parity)
   # (Lapilli) the window products of Gemma 4 on a V100 (wgemm::Format::Q8Cols): every epilogue and scale against double
   add_executable(q8_cols_window_test tests/kernels/q8_cols_window_test.cpp)
   target_include_directories(q8_cols_window_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

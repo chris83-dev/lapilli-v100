@@ -21,6 +21,7 @@ struct PromptV70 {
     const __half* v = nullptr;
     float* out = nullptr;
     int64_t pos0 = 0, span_end = 0, cap = 0;
+    int64_t cs = 0, vcs = 0;   // (v0.13) SegKv's: bytes from a cell to the next with the KV pool (0: [cap][n_kv][hd])
     int n_head = 0, n_kv = 0, window = 0;
 };
 void attn_prompt_v70(const PromptV70& a, int hd, int rows, cudaStream_t st);
@@ -37,6 +38,7 @@ struct DecodeV70 {
     float* out = nullptr;
     void* act = nullptr;
     int64_t cap = 0;
+    int64_t cs = 0, vcs = 0;   // (v0.13) SegKv's: bytes from a cell to the next with the KV pool (0: [cap][n_kv][hd])
     int n_head = 0, n_kv = 0, window = 0, rot = 0;
 };
 bool attn_decode_v70(const Attn& d, int rows, cudaStream_t st);

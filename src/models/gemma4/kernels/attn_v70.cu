@@ -108,11 +108,12 @@ __global__ void __launch_bounds__(PromptCfg<HD>::NTH, 1) prompt_v70_kernel(Promp
     uint4 fk[LPT], fv[LPT];               // the next tile's K and V
     const auto fetch = [&](int ti, bool v_too) {
         const __half* base = v_too ? a.v : a.k;
+        const int64_t cs = v_too ? a.vcs : a.cs;   // (v0.13) with the KV pool a position's cells sit side by side
 #pragma unroll
         for (int u = 0; u < LPT; ++u) {
             const int key = ti * KT + cell_t + CSTEP * u;
             uint4 w = make_uint4(0, 0, 0, 0);
-            if (key >= kmin && key <= kmax) w = *reinterpret_cast<const uint4*>(base + ((size_t) (key % cap) * a.n_kv + kvh) * HD + d8);
+            if (key >= kmin && key <= kmax) w = *reinterpret_cast<const uint4*>(base + kv_elem(cs, key % cap, a.n_kv, kvh, HD, 2) + d8);
             if (v_too) fv[u] = w;
             else fk[u] = w;
         }
@@ -341,7 +342,7 @@ __global__ void __launch_bounds__(DecCfg<HD, ONE>::NTH) decode_v70_kernel(Decode
                 const int key = t * KT + cell_p + PSTEP * u;
                 fv[2 * u] = fv[2 * u + 1] = make_uint4(0, 0, 0, 0);
                 if (key >= kmin && key <= kmax) {
-                    const __half* src = a.k + ((size_t) (key % cap) * a.n_kv + kvh) * HD + 8 * pp;
+                    const __half* src = a.k + kv_elem(a.cs, key % cap, a.n_kv, kvh, HD, 2) + 8 * pp;   // (v0.13) the pool's cells
                     fv[2 * u] = *reinterpret_cast<const uint4*>(src);
                     fv[2 * u + 1] = *reinterpret_cast<const uint4*>(src + H);
                 }
@@ -352,9 +353,9 @@ __global__ void __launch_bounds__(DecCfg<HD, ONE>::NTH) decode_v70_kernel(Decode
                 const int key = t * KT + cell_t + CSTEP * u;
                 fk[u] = fv[u] = make_uint4(0, 0, 0, 0);
                 if (key >= kmin && key <= kmax) {
-                    const size_t at = ((size_t) (key % cap) * a.n_kv + kvh) * HD + d8;
-                    fk[u] = *reinterpret_cast<const uint4*>(a.k + at);
-                    fv[u] = *reinterpret_cast<const uint4*>(a.v + at);
+                    // (v0.13) K and V each through kv_elem: with the KV pool their cells sit cs / vcs bytes apart
+                    fk[u] = *reinterpret_cast<const uint4*>(a.k + kv_elem(a.cs, key % cap, a.n_kv, kvh, HD, 2) + d8);
+                    fv[u] = *reinterpret_cast<const uint4*>(a.v + kv_elem(a.vcs, key % cap, a.n_kv, kvh, HD, 2) + d8);
                 }
             }
         }
@@ -604,6 +605,7 @@ bool attn_decode_v70(const Attn& d, int rows, cudaStream_t st) {
         b.pos = a.pos + row0;
         b.part = a.part + (size_t) row0 * sh.n_head * splits * (sh.hd + 2);
         b.k = static_cast<const __half*>(d.kv.c[s].k), b.v = static_cast<const __half*>(d.kv.c[s].v), b.cap = d.kv.c[s].cap;
+        b.cs = d.kv.c[s].cs, b.vcs = d.kv.c[s].vcs;   // (v0.13)
         if (sh.hd == 256) launch_decode<256, false>(b, n, splits, st);
         else launch_decode<512, true>(b, n, splits, st);
     }

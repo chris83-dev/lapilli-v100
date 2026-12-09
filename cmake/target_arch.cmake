@@ -26,14 +26,11 @@ foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
   endif()
   set(BASALT_CUDA_CC ${_base})
 endforeach()
-# the architecture of the targets that use the FP4 / block-scaled tensor-core instructions. (Lapilli) The V100 never launches
-# them (the engine refuses any other card): CUDA 12.6 and 12.7 do not know sm_120a, so they build for sm_70 there (their
-# Blackwell instructions sit behind __CUDA_ARCH__ guards); CUDA 12.8 and 12.9 build them for sm_120a, as Lapilli did before
-if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.8)
-  set(BASALT_CUDA_ARCH_A "70")
-else()
-  set(BASALT_CUDA_ARCH_A "120a-real")
-endif()
+# the architecture of the targets that use the FP4 / block-scaled tensor-core instructions. (Lapilli) sm_70 with every CUDA
+# toolkit: their Blackwell instructions sit behind __CUDA_ARCH__ guards, and these targets also hold V100 kernels the engine
+# launches (window_gemm_v70.cu, the sm_70 paths of the prompt kernels q8_gemm, fp8_gemm, moe_fp4, fp4_dense). Built for
+# sm_120a alone, as CUDA 12.8 and 12.9 did before v0.13, the V100 found no image of them ("no kernel image").
+set(BASALT_CUDA_ARCH_A "70")
 add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})
 if(BASALT_ARM64)
   include(${CMAKE_CURRENT_LIST_DIR}/arm64.cmake)

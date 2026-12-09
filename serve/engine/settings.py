@@ -3,12 +3,25 @@ model file next to its conversations (modelfile.cache_dir, lapilli-settings.json
 start the command line (or --config) still wins, then the page's choice, then the defaults: images on when the file
 carries a projector (`--vision dynamic` holds no VRAM at rest), and a context of DEFAULT_CONTEXT tokens (the model's own
 length when shorter). People run Lapilli without anything around it, so the page is where they set it; a tool that starts
-the server follows what it serves rather than passing these flags."""
+the server follows what it serves rather than passing these flags.
+
+(v0.13, the model configurator) The same file keeps the page's DEFAULTS for the answers, for every client of this server:
+the sampling (temperature, top-p, top-k, min-p, penalties) and the reasoning (effort, budget). They apply to the next request
+without a restart; a request's own value still wins, and so do the command line and --config (the page cannot change
+those). DEFAULT_KEYS, check_default."""
 import json
 import os
 from pathlib import Path
 
 FILE = "lapilli-settings.json"
+# (v0.13) the answers' defaults the page may set: the sampling keys a request may also give (config.SAMPLING_KEYS's rules)
+# and the reasoning ones (the server's --reasoning-effort choices, and a budget in tokens, 0 = none)
+SAMPLING_DEFAULT_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
+                         "repetition_penalty")
+REASONING_DEFAULT_KEYS = ("reasoning_effort", "reasoning_budget_tokens")
+DEFAULT_KEYS = SAMPLING_DEFAULT_KEYS + REASONING_DEFAULT_KEYS
+EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+BUDGET_MAX = 1 << 24
 # without a choice. 65,536: 32,768 was short for code with thinking on Flash-Next (a model that
 # keeps earlier turns' thinking in its context filled it in two exchanges); the engines with elastic caches back only
 # their first 32,768 positions at start and grow on use
@@ -31,7 +44,39 @@ def load(path) -> dict:
         out["max_context"] = n
     if data.get("vision") in ("on", "off"):
         out["vision"] = data["vision"]
+    d = data.get("defaults")
+    if isinstance(d, dict):                    # (v0.13) each by its rule; one it does not know or cannot accept is dropped
+        kept = {}
+        for k, v in d.items():
+            try:
+                kept[k] = check_default(k, v)
+            except ValueError:
+                pass
+        if kept:
+            out["defaults"] = kept
     return out
+
+
+def check_default(key: str, value):
+    """(v0.13) An answers' default the page may set, as kept (a whole float stays a float, a count an int); ValueError says
+    why not. The sampling keys follow the rules every request follows (config.SAMPLING_KEYS)."""
+    if key in SAMPLING_DEFAULT_KEYS:
+        from serve.config import SAMPLING_KEYS
+        convert, ok, expected = SAMPLING_KEYS[key]
+        if isinstance(value, bool) or value is None or not ok(value):
+            raise ValueError(f"{key}: expected {expected}, not {value!r}")
+        return convert(value)
+    if key == "reasoning_effort":
+        if value not in EFFORTS:
+            raise ValueError(f"reasoning_effort: one of {', '.join(EFFORTS)}, not {value!r}")
+        return value
+    if key == "reasoning_budget_tokens":
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= BUDGET_MAX:
+            raise ValueError(f"reasoning_budget_tokens: a whole number of tokens from 0 (none) to {BUDGET_MAX}, not {value!r}")
+        return value
+    raise ValueError(f"{key}: not a setting the page can change")
 
 
 def save(path, data: dict) -> None:
@@ -39,8 +84,8 @@ def save(path, data: dict) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps({k: data[k] for k in ("max_context", "vision") if k in data}, indent=1) + "\n",
-                   encoding="utf-8")
+    tmp.write_text(json.dumps({k: data[k] for k in ("max_context", "vision", "defaults") if data.get(k) not in (None, {})},
+                              indent=1) + "\n", encoding="utf-8")
     os.replace(tmp, p)
 
 

@@ -516,6 +516,22 @@
           </div>
         </div>
       </div>
+      <div class="carte" id="carte-defauts" hidden>
+        <div class="carte__tete carte__tete--icone"><span class="carte__icone" aria-hidden="true"><svg class="ic"><use href="web/lapilli-icons.svg#i-reflexion"/></svg></span><span class="carte__titre" data-fr="Réponses par défaut">Default answers</span></div>
+        <p class="doux" data-fr="Pour toutes les applications qui utilisent ce serveur, quand une requête ne les donne pas. Enregistrer les applique tout de suite, sans relancer le moteur. La discussion de cette page garde sa propre réflexion, et sa température, son top-p et son top-k quand tu les règles.">For every app that uses this server, when a request does not set them. Saving applies them at once,
+          without restarting the engine. This page's chat keeps its own thinking setting, and its own temperature, top-p and top-k
+          when you set them.</p>
+        <div class="defauts" id="d-liste"></div>
+        <div class="carte__pied">
+          <button class="btn btn--accent btn--petit" id="d-enregistrer" type="button" disabled data-fr="Enregistrer">Save</button>
+          <div class="etat-moteur" id="d-etat-boite" hidden>
+            <svg class="ic" id="d-etat-ic" hidden><use href="web/lapilli-icons.svg#i-succes"/></svg>
+            <span class="petit" id="d-etat" role="status"></span>
+            <button class="btn btn--icone btn--mini" id="d-etat-fermer" type="button" aria-label="Dismiss" data-fr-aria-label="Fermer" title="Close" data-fr-title="Fermer" hidden>
+              <svg class="ic"><use href="web/lapilli-icons.svg#i-croix"/></svg></button>
+          </div>
+        </div>
+      </div>
       <div class="carte">
         <div class="carte__tete carte__tete--icone"><span class="carte__icone" aria-hidden="true"><svg class="ic"><use href="web/lapilli-icons.svg#i-carte"/></svg></span><span class="carte__titre" data-fr="Matériel">Hardware</span></div>
         <dl class="faits" id="faits-machine"></dl>

@@ -487,6 +487,19 @@ div.outil__cle { margin: 0 0 6px; }
 /* the state of a change, beside the button: waiting or restarting in plain words; its result in a tinted box that
    holds its icon, its words and the small cross that closes it, close together at any width */
 .etat-moteur { display: flex; align-items: flex-start; gap: 6px; flex: 0 1 auto; min-width: 0; color: var(--encre-douce); }
+/* (v0.13, the model configurator) Default answers: one block per setting (its name and where its value comes from, the input
+   and its "↺", its words under it), two columns where they fit */
+.defauts { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 16px 22px; }
+.defaut { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.defaut__tete { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 13.5px; font-weight: 600;
+                color: var(--encre-2); }
+.defaut__tete label { min-width: 0; }
+.defaut__source { flex: 0 0 auto; font-size: 12px; font-weight: 500; color: var(--encre-douce); white-space: nowrap; }
+.defaut__source[data-source="page"] { color: var(--accent-texte); }
+.defaut__corps { display: flex; gap: 6px; align-items: center; }
+.defaut__corps .entree { flex: 1 1 auto; min-width: 0; font-variant-numeric: tabular-nums; }
+.defaut__corps .btn--icone { flex: 0 0 auto; }
+.defaut__note { margin: 0; }
 .etat-moteur > span { min-width: 0; padding: 5px 0; overflow-wrap: anywhere; }
 .etat-moteur > .ic { width: 16px; height: 16px; margin-top: 6px; }
 .etat-moteur[data-genre] { padding: 0 2px 0 10px; border-radius: 10px; }

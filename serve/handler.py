@@ -891,8 +891,15 @@ def make_handler(target: Service | Router):
                 if path == "/api/engine-settings":       # (Lapilli) a new context and/or image input, by a restart
                     if not self._own_page("engine settings can be changed"):
                         return
-                    self._json(202, router.shown().request_engine_settings(context=req.get("context"),
-                                                                            vision=req.get("vision")))
+                    shown = router.shown()
+                    # (v0.13) the answers' defaults: applied at once, no restart (200); with a context or image input too,
+                    # those are queued as before (202)
+                    out = shown.set_answer_defaults(req.get("defaults")) if req.get("defaults") is not None else {}
+                    if out and req.get("context") is None and req.get("vision") is None:
+                        self._json(200, out)
+                        return
+                    self._json(202, {**out, **shown.request_engine_settings(context=req.get("context"),
+                                                                            vision=req.get("vision"))})
                     return
                 if path == "/api/totals-reset":
                     shown = router.shown()

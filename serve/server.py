@@ -264,7 +264,8 @@ def page_settings_for(a, file_engine: list[str], cli_engine: list[str]) -> tuple
     else:
         vision_source = "command line"
     return mode, {"path": str(store), "native_context": native, "context_source": context_source,
-                  "vision_source": vision_source, "vision_available": has_projector}
+                  "vision_source": vision_source, "vision_available": has_projector,
+                  "defaults": saved.get("defaults") or {}}          # (v0.13) the page's kept answer defaults
 
 
 def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: list[str], known, plan, page=None) -> dict:
@@ -427,7 +428,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     if not a.mock_engine:
         vision = None
         env = child_env(cfg)
-        sampling_defaults = {**sampling_defaults_from_config(cfg), **a.sampling_launch}
+        sampling_file = sampling_defaults_from_config(cfg)       # (v0.13) kept apart: the configurator's "model file"
+        sampling_defaults = {**sampling_file, **a.sampling_launch}
         if a.lazy and not multi:
             drop_sidecar_vision(cfg)
         shown = [x for x in cfg["items"] if x not in cfg.get("shared_items", ())]
@@ -495,12 +497,17 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
     svc.page_settings = cfg.get("page_settings")      # (Lapilli) what the page's Engine settings show and change
+    # (Lapilli, v0.13) the answers' defaults by origin (Service.apply_answer_defaults): the model file's, the launch's, the
+    # page's kept ones
+    svc.sampling_file = sampling_file if not a.mock_engine else {}
+    svc.sampling_launch = dict(a.sampling_launch)
+    svc.reasoning_launch = {"reasoning_effort": a.reasoning_effort, "reasoning_budget_tokens": a.reasoning_budget_tokens}
+    svc.page_defaults = dict((svc.page_settings or {}).get("defaults") or {})
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
     svc.min_free_vram_mib = a.min_free_vram_mib or 0
-    svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
     svc.answer_room = a.answer_room
-    svc.reasoning_effort = a.reasoning_effort
+    svc.apply_answer_defaults()                       # sampling_defaults, reasoning_effort, reasoning_budget_tokens
     svc.thinking_loop_tokens = a.thinking_loop_tokens
     svc.force_call_on_reopen = a.force_call_on_reopen
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads

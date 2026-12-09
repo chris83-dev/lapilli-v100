@@ -178,6 +178,13 @@ class Service:
         # a request's own grammar needs --gbnf-grammar on and an engine started with --grammar
         self.gbnf_grammar = bool(gbnf_grammar and grammar_engine)
         self.sampling_defaults = dict(sampling_defaults or {})   # the model file's sampling defaults
+        # (Lapilli, v0.13, the model configurator) the answers' defaults by origin, merged into sampling_defaults and the
+        # reasoning ones by apply_answer_defaults: the model file's, the page's (kept in lapilli-settings.json), and the
+        # launch's (the command line or --config, which win and which the page cannot change)
+        self.sampling_file: dict = dict(sampling_defaults or {})
+        self.sampling_launch: dict = {}
+        self.reasoning_launch: dict = {}
+        self.page_defaults: dict = {}
         self.fifo = threading.Lock()
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}
@@ -647,6 +654,72 @@ class Service:
                 return False
             yield "ping", None
 
+    # ---- (Lapilli, v0.13) the answers' defaults the page sets (the model configurator) ----
+    def apply_answer_defaults(self) -> None:
+        """The defaults a request that leaves them out takes: the command line and --config first, then the page's, then
+        the model file's (sampling) or none (reasoning). New whole values: a request in flight keeps what it read."""
+        from serve.engine import settings as page
+        pd = dict(self.page_defaults or {})
+        self.sampling_defaults = {**self.sampling_file, **{k: v for k, v in pd.items() if k in page.SAMPLING_DEFAULT_KEYS},
+                                  **self.sampling_launch}
+        rl = self.reasoning_launch or {}
+        effort = rl.get("reasoning_effort")
+        self.reasoning_effort = effort if effort is not None else pd.get("reasoning_effort")
+        budget = rl.get("reasoning_budget_tokens")
+        self.reasoning_budget_tokens = budget if budget is not None else (pd.get("reasoning_budget_tokens") or 0)
+
+    def answer_defaults(self) -> list:
+        """GET /api/engine-settings "defaults": each key the page may set, its value now, where it comes from ("launch": the
+        command line or --config, which the page cannot change; "page"; "model file"; "none"), and the model file's own
+        value (what "↺" gives back)."""
+        from serve.engine import settings as page
+        pd, rl = self.page_defaults or {}, self.reasoning_launch or {}
+        out = []
+        for k in page.DEFAULT_KEYS:
+            sampling = k in page.SAMPLING_DEFAULT_KEYS
+            launch = self.sampling_launch.get(k) if sampling else rl.get(k)
+            file_value = self.sampling_file.get(k) if sampling else None
+            if launch is not None:
+                value, source = launch, "launch"
+            elif k in pd:
+                value, source = pd[k], "page"
+            elif file_value is not None:
+                value, source = file_value, "model file"
+            else:
+                value, source = None, "none"
+            out.append({"key": k, "value": value, "source": source, "model_file": file_value})
+        return out
+
+    def set_answer_defaults(self, changes) -> dict:
+        """POST /api/engine-settings {"defaults": {key: value or null}}: the page's defaults (null takes the page's own back:
+        the model file's, or none, returns), kept for the next start and applied to the next request, no restart.
+        ValueError: refused, nothing changed."""
+        from serve.engine import settings as page
+        ps = self.page_settings
+        if not ps or not ps.get("path"):
+            raise ValueError("this server cannot keep answer defaults for this model")
+        if not isinstance(changes, dict) or not changes:
+            raise ValueError("defaults: an object of the settings to change")
+        rl = self.reasoning_launch or {}
+        new = dict(self.page_defaults or {})
+        for k, v in changes.items():
+            if k not in page.DEFAULT_KEYS:
+                raise ValueError(f"{k}: not a setting the page can change")
+            launched = self.sampling_launch.get(k) if k in page.SAMPLING_DEFAULT_KEYS else rl.get(k)
+            if launched is not None:
+                raise ValueError(f"{k} is set on the server's command line or in its config file: change it there")
+            if v is None:
+                new.pop(k, None)
+            else:
+                new[k] = page.check_default(k, v)
+        kept = page.load(ps["path"])
+        kept["defaults"] = new
+        page.save(ps["path"], kept)
+        self.page_defaults = new
+        self.apply_answer_defaults()
+        print(f"[server] answer defaults: {', '.join(f'{k}={v}' for k, v in new.items()) or 'none from the page'}", flush=True)
+        return {"status": "ok", "defaults": self.answer_defaults()}
+
     # ---- (Lapilli) the Engine settings of the server's own page ----
     def engine_settings(self) -> dict:
         """GET /api/engine-settings: the context and image input this model runs with, what the page may offer, where
@@ -665,7 +738,9 @@ class Service:
                             "choices": page.context_choices(native), "source": ps.get("context_source")},
                 "vision": {"value": "on" if self.vision is not None else "off", "available": bool(ps.get("vision_available")),
                            "source": ps.get("vision_source")},
-                "loaded": self.loaded(), "queued": queued, "state": state}
+                "loaded": self.loaded(), "queued": queued, "state": state,
+                # (v0.13) the answers' defaults, changed without a restart (set_answer_defaults)
+                "defaults": self.answer_defaults() if ps.get("path") else None}
 
     def request_engine_settings(self, context=None, vision=None) -> dict:
         """POST /api/engine-settings: queue a new context and/or image input. Applied by restarting the engine once

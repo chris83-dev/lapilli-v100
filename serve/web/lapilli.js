@@ -276,6 +276,7 @@ function resumeMoteur(o) {
   return t.charAt(0).toUpperCase() + t.slice(1);
 }
 function dessinerReglagesMoteur() {
+  dessinerDefauts();                                 // (v0.13) the Default answers card reads the same answer
   const m = reglagesMoteur, carte = $("carte-reglages-moteur");
   carte.hidden = !(m && m.supported);
   ligneContexte();                                 // the drawer's link to this card follows it
@@ -392,6 +393,142 @@ $("m-appliquer").onclick = async () => {
   }
   lireReglagesMoteur();
 };
+
+// ------------------------------------------------------------------ Default answers (v0.13, the model configurator)
+// The answers' defaults this server keeps for its model, for every app that uses it (GET/POST api/engine-settings, "defaults"):
+// applied at once, no restart; a request's own value still wins. Each one says where its value comes from: the model file,
+// this page ("set here", "↺" gives it back), or the server's command line or config file (then it cannot change here).
+const DEFAUTS_REPONSES = [
+  {cle: "temperature", nom: ["Temperature", "Température"], min: 0, max: 2, pas: 0.05, sens: "decimal",
+   note: ["Higher writes more freely; 0 always gives the same answer.", "Plus haut, le modèle écrit plus librement ; 0 donne toujours la même réponse."]},
+  {cle: "top_p", nom: ["Top-p", "Top-p"], min: 0.01, max: 1, pas: 0.01, sens: "decimal",
+   note: ["Keeps the most likely words that add up to this share.", "Garde les mots les plus probables qui atteignent cette part."]},
+  {cle: "top_k", nom: ["Top-k", "Top-k"], min: 0, max: 1000, pas: 1, sens: "numeric",
+   note: ["Keeps this many of the most likely words (0: all of them).", "Garde ce nombre de mots parmi les plus probables (0 : tous)."]},
+  {cle: "min_p", nom: ["Min-p", "Min-p"], min: 0, max: 1, pas: 0.01, sens: "decimal",
+   note: ["Drops the words far less likely than the best one.", "Écarte les mots bien moins probables que le meilleur."]},
+  {cle: "presence_penalty", nom: ["Presence penalty", "Pénalité de présence"], min: -2, max: 2, pas: 0.1, sens: "decimal",
+   note: ["Above 0, pushes towards words not used yet.", "Au-dessus de 0, pousse vers des mots pas encore employés."]},
+  {cle: "frequency_penalty", nom: ["Frequency penalty", "Pénalité de fréquence"], min: -2, max: 2, pas: 0.1, sens: "decimal",
+   note: ["Above 0, holds back the words already used often.", "Au-dessus de 0, freine les mots déjà souvent employés."]},
+  {cle: "repetition_penalty", nom: ["Repetition penalty", "Pénalité de répétition"], min: 0.5, max: 2, pas: 0.01, sens: "decimal",
+   note: ["Above 1, holds back repeated words (1: none).", "Au-dessus de 1, freine les répétitions (1 : aucune)."]},
+  {cle: "reasoning_effort", nom: ["Thinking effort", "Effort de réflexion"], choix: ["none", "low", "medium", "high", "xhigh", "max"],
+   note: ["For the requests that name none.", "Pour les requêtes qui n'en donnent pas."]},
+  {cle: "reasoning_budget_tokens", nom: ["Thinking budget", "Budget de réflexion"], min: 0, max: 16777216, pas: 256, sens: "numeric",
+   note: ["At most this many tokens of thinking (0: no limit).", "Au plus ce nombre de jetons de réflexion (0 : sans limite)."]},
+];
+// (French: "effort" is masculine, the adjectives agree with it)
+const EFFORTS = {none: ["none (no thinking)", "aucun (pas de réflexion)"], low: ["low", "faible"], medium: ["medium", "moyen"],
+                 high: ["high", "élevé"], xhigh: ["very high", "très élevé"], max: ["maximum", "maximal"]};
+let choixDefauts = {}, etatDefauts = "", genreDefauts = "", envoiDefauts = false;
+const SOURCES = {launch: ["command line", "ligne de commande"], page: ["set here", "réglé ici"],
+                 "model file": ["model file", "fichier du modèle"], none: ["engine default", "défaut du moteur"]};
+const trT = (paire) => tr(paire[0], paire[1]);
+function valeurDefaut(d) {                         // what the input shows: the choice not saved yet, or what serves
+  return Object.prototype.hasOwnProperty.call(choixDefauts, d.key) ? choixDefauts[d.key] : d.value;
+}
+function texteValeur(def, v) {
+  if (v == null) return "";
+  return def.choix ? trT(EFFORTS[v] || [v, v]) : nf(+v, def.pas < 1 ? 2 : 0);
+}
+function dessinerDefauts() {
+  const m = reglagesMoteur, carte = $("carte-defauts");
+  const liste = m && Array.isArray(m.defaults) ? m.defaults : null;
+  carte.hidden = !liste;
+  if (!liste) return;
+  const parCle = Object.fromEntries(liste.map((d) => [d.key, d]));
+  const boite = $("d-liste");
+  const cles = DEFAUTS_REPONSES.filter((def) => parCle[def.cle]).map((def) => def.cle).join(",");
+  if (boite.dataset.cles !== cles) {                // the blocks, made once for this server's keys
+    boite.replaceChildren(...DEFAUTS_REPONSES.filter((def) => parCle[def.cle]).map((def) => {
+      const el = document.createElement("div");
+      el.className = "defaut";
+      el.dataset.cle = def.cle;
+      const id = `d-${def.cle}`;
+      const entree = def.choix
+        ? `<select class="entree" id="${id}"><option value="">${esc(tr("the model's own", "celui du modèle"))}</option>${def.choix.map((c) => `<option value="${c}">${esc(trT(EFFORTS[c]))}</option>`).join("")}</select>`
+        : `<input class="entree" id="${id}" type="number" min="${def.min}" max="${def.max}" step="${def.pas}" inputmode="${def.sens}">`;
+      el.innerHTML = `<div class="defaut__tete"><label for="${id}">${esc(trT(def.nom))}</label><span class="defaut__source"></span></div>` +
+        `<div class="defaut__corps">${entree}<button class="btn btn--icone btn--mini" type="button" data-retour hidden>${ic("regenerer")}</button></div>` +
+        `<p class="doux petit defaut__note"></p>`;
+      const champ = el.querySelector(".entree");
+      champ.addEventListener(def.choix ? "change" : "input", () => {
+        const brut = champ.value.trim();
+        const v = brut === "" ? null : def.choix ? brut : +brut;
+        const d = (reglagesMoteur.defaults || []).find((x) => x.key === def.cle) || {};
+        if (v === d.value || (v === null && d.source !== "page")) delete choixDefauts[def.cle];
+        else choixDefauts[def.cle] = v;
+        etatDefauts = "";
+        dessinerDefauts();
+      });
+      el.querySelector("[data-retour]").onclick = () => { choixDefauts[def.cle] = null; etatDefauts = ""; dessinerDefauts(); };
+      return el;
+    }));
+    boite.dataset.cles = cles;
+  }
+  for (const el of boite.children) {
+    const def = DEFAUTS_REPONSES.find((x) => x.cle === el.dataset.cle), d = parCle[def.cle];
+    const champ = el.querySelector(".entree"), verrou = d.source === "launch";
+    const v = valeurDefaut(d);
+    const montre = v == null ? (Object.prototype.hasOwnProperty.call(choixDefauts, d.key) && d.model_file != null ? d.model_file : null) : v;
+    if (document.activeElement !== champ) champ.value = montre == null ? "" : String(montre);
+    if (!def.choix) champ.placeholder = d.model_file != null ? String(d.model_file) : tr("engine default", "défaut du moteur");
+    champ.disabled = verrou || envoiDefauts;
+    const src = el.querySelector(".defaut__source");
+    src.textContent = trT(SOURCES[d.source] || [d.source, d.source]);
+    src.dataset.source = d.source;
+    const retour = el.querySelector("[data-retour]");
+    retour.hidden = d.source !== "page" || choixDefauts[d.key] === null;
+    const quoi = d.model_file != null ? tr(`Back to the model file's ${texteValeur(def, d.model_file)}`, `Revenir à la valeur du fichier du modèle (${texteValeur(def, d.model_file)})`)
+      : tr("Back to the engine's default", "Revenir au défaut du moteur");
+    retour.title = quoi;
+    retour.setAttribute("aria-label", quoi);
+    const note = el.querySelector(".defaut__note");
+    if (verrou) phraseDrapeaux(note, tr("Set on the server's command line or in its config file (", "Ce réglage vient de la ligne de commande du serveur ou de son fichier de config ("),
+      `--${def.cle.replace(/_/g, "-")}`, tr("): change it there.", ") : change-le là."));
+    else note.textContent = trT(def.note);
+  }
+  const change = Object.keys(choixDefauts).length > 0;
+  $("d-enregistrer").disabled = !change || envoiDefauts;
+  const texte = etatDefauts || (change ? tr("Not saved yet.", "Pas encore enregistré.") : "");
+  const etat = $("d-etat-boite");
+  $("d-etat").textContent = texte;
+  etat.hidden = !texte;
+  if (genreDefauts && etatDefauts) etat.dataset.genre = genreDefauts; else delete etat.dataset.genre;
+  $("d-etat-ic").toggleAttribute("hidden", !(genreDefauts && etatDefauts));
+  $("d-etat-ic").querySelector("use").setAttribute("href", `web/lapilli-icons.svg#i-${genreDefauts === "echec" ? "erreur" : "succes"}`);
+  $("d-etat-fermer").hidden = !etatDefauts;
+}
+function resumeDefauts(changes) {
+  return Object.entries(changes).map(([k, v]) => {
+    const def = DEFAUTS_REPONSES.find((x) => x.cle === k);
+    const nom = trT(def ? def.nom : [k, k]).toLowerCase();
+    return v == null ? tr(`${nom} given back`, `${nom} rendu au défaut`) : `${nom} ${texteValeur(def || {}, v)}`;
+  }).join(", ");
+}
+$("d-enregistrer").onclick = async () => {
+  const corps = {defaults: {...choixDefauts}};
+  if (!Object.keys(corps.defaults).length) return;
+  envoiDefauts = true;
+  dessinerDefauts();
+  try {
+    const r = await fetch("api/engine-settings", {method: "POST", headers: entetes(true), body: JSON.stringify(corps)});
+    if (!r.ok) throw await refus(r);
+    const j = await r.json();
+    if (reglagesMoteur && Array.isArray(j.defaults)) reglagesMoteur.defaults = j.defaults;
+    etatDefauts = tr(`Saved: ${resumeDefauts(corps.defaults)}.`, `Enregistré : ${resumeDefauts(corps.defaults)}.`);
+    genreDefauts = "ok";
+    choixDefauts = {};
+    lireProps();                                      // the chat drawer's "Model defaults" follow
+  } catch (e) {
+    etatDefauts = e.detail ? tr(`Not saved: ${sansPoint(e.detail)}.`, `Non enregistré : ${sansPoint(e.detail)}.`) : e.message;
+    genreDefauts = "echec";
+  }
+  envoiDefauts = false;
+  dessinerDefauts();
+};
+$("d-etat-fermer").onclick = () => { etatDefauts = ""; genreDefauts = ""; dessinerDefauts(); };
 
 // ------------------------------------------------------------------ a newer page on the server
 // The server reads its page files at each request: a tab opened before an update keeps running the old code until it is

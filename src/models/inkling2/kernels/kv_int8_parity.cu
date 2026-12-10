@@ -525,8 +525,9 @@ static std::vector<MmaCase> reduced_mma_cases() {
 
 static const char* flag(int f) { return f < 0 ? "-" : f ? "1" : "0"; }
 
-static bool check_attention_mma(bool reduced) {
-    constexpr int rows = ink::kDecodeRows, cap = 262144 + rows;
+static bool check_attention_mma(bool reduced, bool slices_only = false) {
+    constexpr int rows = ink::kDecodeRows;
+    const int cap = (slices_only ? 8192 : 262144) + rows;
     std::mt19937 rng(0x4b323062);
     std::normal_distribution<float> normal(0.f, 0.4f);
     std::vector<float> q(rows * kOutput), r(rows * ink::kHeads * ink::kRel), sink(rows * ink::kHeads),
@@ -563,7 +564,9 @@ static bool check_attention_mma(bool reduced) {
     const int mma_min_keys = ink::attention_decode_int8_test_min_keys();
     const std::vector<MmaCase> cases = reduced ? reduced_mma_cases() : std::vector<MmaCase>{};
     std::vector<int> depths;
-    if (reduced) {
+    if (slices_only) {
+        depths.push_back(8192);
+    } else if (reduced) {
         for (const MmaCase& c : cases)
             if (depths.empty() || depths.back() != c.depth) depths.push_back(c.depth);
     } else {
@@ -701,6 +704,7 @@ static bool check_attention_mma(bool reduced) {
             }
             continue;
         }
+        if (!slices_only) {
         DecodeResult singleton[rows];
         bool singleton_schedule[rows] = {};
         for (int j = 0; j < rows && ok; ++j) {
@@ -755,21 +759,25 @@ static bool check_attention_mma(bool reduced) {
                        schedule && singleton_schedule[first + j], shard_invariant);
             }
         }
-        // Deep rows under the card's slice count and under 64, the most any card takes, against the CPU: each row alone and
-        // in every window.
-        if (ok && (depth == kKeysAllSlices || depth == 131072)) {
+        }
+        // Check both a forced non-64 count and 64 against the CPU, including a depth above the 60-slice boundary.
+        if (ok && (slices_only || depth == kKeysAllSlices || depth == 131072)) {
             const int card = ink::attention_decode_int8_slices();
             double worst_abs[2] = {}, worst_rel[2] = {};
             for (int arm = 0; arm < 2 && ok; ++arm) {
-                const int slices = arm == 0 ? card : 64;
+                const int slices = arm == 0 ? 60 : 64;
                 ink::attention_decode_int8_test_set_slices(slices);
+                DecodeResult singleton[rows];
+                for (int j = 0; j < rows && ok; ++j) ok = run(j, 1, Reader::Auto, singleton[j]);
                 const auto measure = [&](int first, int width, const char* how) {
                     DecodeResult got;
-                    if (!run(first, width, Reader::Mma, got)) return false;
+                    if (!run(first, width, Reader::Auto, got)) return false;
                     double abs = 0., rel = 0., rel_sq = 0.;
                     int rel_count = 0;
                     bool finite = true;
-                    for (int j = 0; j < width; ++j)
+                    bool invariant = true;
+                    for (int j = 0; j < width; ++j) {
+                        invariant &= same_output(got, j, singleton[first + j], 0);
                         for (int d = 0; d < kOutput; ++d) {
                             const double want = ref[(first + j) * kOutput + d], have = got.fp32[j * kOutput + d];
                             finite &= std::isfinite(have);
@@ -781,21 +789,28 @@ static bool check_attention_mma(bool reduced) {
                                 ++rel_count;
                             }
                         }
+                    }
                     std::printf("kv slices accuracy: depth=%d slices=%d %s T=%d first=%d max_abs=%.7g max_rel(|ref|>=1e-2)=%.7g "
-                                "rms_rel=%.7g finite=%d\n", depth, slices, how, width, first, abs, rel,
-                                rel_count ? std::sqrt(rel_sq / rel_count) : 0., finite);
+                                "rms_rel=%.7g finite=%d invariant=%d\n", depth, slices, how, width, first, abs, rel,
+                                rel_count ? std::sqrt(rel_sq / rel_count) : 0., finite, invariant);
                     worst_abs[arm] = std::max(worst_abs[arm], abs);
                     worst_rel[arm] = std::max(worst_rel[arm], rel);
-                    return finite && abs < 0.002 && rel < 0.05;
+                    return finite && invariant && abs < 0.002 && rel < 0.05;
                 };
                 for (int j = 0; j < rows && ok; ++j) ok = measure(j, 1, "alone");
                 for (const int width : {2, 3, 5, 6, 7, 8}) {
                     if (!ok) break;
                     ok = measure(3 - (width - 1) / 2, width, "window");
                 }
+                if (ok) {
+                    DecodeResult segmented, separate;
+                    ok = run(0, 8, Reader::Auto, segmented, true) && run(5, 3, Reader::Auto, separate, false, true);
+                    for (int j = 0; j < 8 && ok; ++j)
+                        ok = j < 5 ? same_output(segmented, j, singleton[j], 0) : same_output(segmented, j, separate, j - 5);
+                }
             }
             ink::attention_decode_int8_test_set_slices(card);
-            std::printf("kv slices accuracy: depth=%d worst max_abs slices %d/64=%.7g/%.7g max_rel=%.7g/%.7g\n", depth, card,
+            std::printf("kv slices accuracy: depth=%d worst max_abs slices 60/64=%.7g/%.7g max_rel=%.7g/%.7g\n", depth,
                         worst_abs[0], worst_abs[1], worst_rel[0], worst_rel[1]);
         }
     }
@@ -984,9 +999,10 @@ static bool check_decode_graph(bool reduced) {
 int main(int argc, char** argv) {
     const bool bench = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
     const bool reduced = argc == 2 && std::strcmp(argv[1], "--reduced") == 0;
+    if (argc == 2 && std::strcmp(argv[1], "--decode-slices") == 0) return check_attention_mma(false, true) ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "--bench-ring") == 0) return bench_register_ring() ? 0 : 1;
     if (argc > 2 || (argc == 2 && !bench && !reduced)) {
-        std::fprintf(stderr, "usage: inkling2_kv_int8_parity [--bench | --reduced | --bench-ring]\n");
+        std::fprintf(stderr, "usage: inkling2_kv_int8_parity [--bench | --reduced | --bench-ring | --decode-slices]\n");
         return 2;
     }
 

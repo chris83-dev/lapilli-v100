@@ -70,6 +70,7 @@ constexpr int kGroup = kHeads / kKvHeads;    // 3 query heads a key/value head
 // the most slices a row takes (scratch, tables); a card's own count (slices.hpp, MmaDevice::slices) is at most this
 constexpr int kMaxSplits = 64;
 constexpr int kRegisterResident = 3;   // the register-staged window plans' blocks a multiprocessor (their launch bound)
+static_assert(kWarps * kTile == kDecodeSpanUnit && kMaxSplits == kDecodeMaxSplits, "the slices attn_prompt.cu's decode kernels cut");
 constexpr int kWindowMmaSplits = 32;
 constexpr int kMmaMinKeys = kMmaDeepMinKeys;
 constexpr bool kMmaSingleton = true;  // a deep row uses the same arithmetic alone and in a verify window
@@ -2124,6 +2125,7 @@ struct MmaLaunch {
 struct MmaDevice {
     int sms = 0, l2 = 0;
     int slices = kMaxSplits;   // an INT8 row's most slices on this card (slices.hpp), the same for every plan and reader
+    void* slices_device = nullptr;   // this device's address of c_slices
     MmaLaunch plans[3][2];  // narrow, one slab, two slabs; L2-resident/streaming
     MmaLaunch two_stage_ring, three_stage_ring, one_stage_ping_pong;
     MmaLaunch singleton;
@@ -2220,6 +2222,7 @@ const MmaDevice& mma_device(int dev) {
         std::sort(resident.begin(), resident.end());
         d.slices = slice_count(d.sms, resident, kKvHeads, kWindowMmaSplits, kMaxSplits);
         check_mma_probe(cudaMemcpyToSymbol(c_slices, &d.slices, sizeof(int)));
+        check_mma_probe(cudaGetSymbolAddress(&d.slices_device, c_slices));
         std::string per;
         for (const int r : resident) per += (per.empty() ? "" : "/") + std::to_string(r);
         basalt::log::info("basalt inkling2", "attention slices %d (SMs %d, resident %s)", d.slices, d.sms, per.c_str());
@@ -2447,6 +2450,11 @@ void launch_mma(const AttnArgs& a, int rows, int min_keys, int64_t max_keys, int
 
 void attention_decode_int8_init() { (void) mma_device(opt_in_device()); }
 
+// The V100 tensor-core reader uses the same device constant as the combine kernel.
+const int* attention_decode_int8_slices_device() {
+    return static_cast<const int*>(mma_device(opt_in_device()).slices_device);
+}
+
 // Only full-cache INT8 has an MMA reader. Its cutoff is a property of the row, not the padded launch bound.
 static bool mma_decode(const AttnArgs& a, int rows, int64_t max_keys) {
     const int limit = (a.seg.at.n > 0 || a.seg.at_d != nullptr) ? kBatchRows : kDecodeRows;
@@ -2479,7 +2487,9 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
     const bool use_mma = !a.int8 && !volta;
     const int mma_z = a.window > 0 ? kWindowMmaSplits : z;
     if (volta) {
-        if (rows >= 2 && a.window == 0 && a.seg.at.n == 0 && a.seg.at_d == nullptr && !a.int8 && rows_on()) {   // a window's rows share each tile's loads (fp16, E4M3)
+        if (attention_decode_partials_v70(a, rows, z, part_ml, part_acc, stream)) {
+            // the slices' partials are written; the combine below merges them
+        } else if (rows >= 2 && a.window == 0 && a.seg.at.n == 0 && a.seg.at_d == nullptr && !a.int8 && rows_on()) {   // a window's rows share each tile's loads (fp16, E4M3)
             static bool attr_rows[kOptInDevices] = {};
             if (bool& set = attr_rows[opt_in_device()]; !set) {   // a block an SM, its shared memory past the default 48 KB
                 cudaFuncSetAttribute(attn_rows_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(SmemRows));

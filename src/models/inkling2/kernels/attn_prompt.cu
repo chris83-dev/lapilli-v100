@@ -10,7 +10,9 @@
 // position comes from the chunk's own buffer (a full layer's cache, a sliding-window layer's stage), an earlier one from
 // the cache (a window ring or the full cache).
 #include "basalt/kernels/kv_fp4.cuh"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/volta_compat.cuh"
+#include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 #include "attn_mma.cuh"
 
@@ -19,12 +21,17 @@
 #include <cuda_runtime.h>
 #include <mma.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
 
+namespace bk = basalt::kernels;
+
 namespace basalt::models::inkling2 {
+const int* attention_decode_int8_slices_device();
+
 namespace {
 
 constexpr int kPos = 64;                  // positions a block
@@ -755,7 +762,7 @@ struct alignas(32) Smem70 {
 // the column (key or dimension) of accumulator element e of this lane, within its 16x16 tile
 __device__ __forceinline__ int acc_col70(int lane, int e) { return 8 * ((lane >> 3) & 1) + 4 * (e >> 2) + (lane & 2) + (e & 1); }
 
-template <bool FP8>
+template <bool FP8, bool INT8 = false>
 __global__ void __launch_bounds__(kThreads70, 1) attn_prompt_v70_kernel(const AttnPromptArgs a, const int rows, float* __restrict__ out) {
     using namespace nvcuda;
     extern __shared__ __align__(32) unsigned char smem_raw[];
@@ -797,7 +804,7 @@ __global__ void __launch_bounds__(kThreads70, 1) attn_prompt_v70_kernel(const At
     const auto far_tile = [&](int64_t k0) { return q0 - k0 - (kKeys - 1) >= kExtent; };
     for (int64_t k0 = lo / kKeys * kKeys; k0 <= hi; k0 += kKeys) {
         __syncthreads();   // every warp is done with the previous tile (and the queries are written)
-        load_tile_v70<FP8, false, kThreads70>(a, sm.t, kvh, k0, lo, hi, tid);
+        load_tile_v70<FP8, INT8, kThreads70>(a, sm.t, kvh, k0, lo, hi, tid);
         basalt::volta::cp_async_commit();
         basalt::volta::cp_async_wait<0>();
         // the bias band: row b holds the table's column d = q0 - k0 - (kKeys - 1) + b, zero outside [0, kExtent)
@@ -960,20 +967,344 @@ bool prompt_v70() {
     return cc[d] == 7;
 }
 
+// (Lapilli) the INT8 cache's prompt runs on the tensor-core kernel too: its tiles are dequantised to fp16 as the emulated
+// kernel's are. BASALT_INK_PROMPT_INT8_V70=0 (read once) sends it back to the emulated kernel.
+bool prompt_int8_v70() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_INK_PROMPT_INT8_V70");
+        return !(e != nullptr && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+
+// ---------------------------------------------------------------- (Lapilli, V100) a decode window on the tensor cores
+// attn_decode_v70_kernel: the rows of a decode window (a conversation's, or one segment of a batch window: its own cache) over
+// one slice of the keys and one key/value head, for attn_combine_kernel. The slices are attn.cu's (a row's own key count fixes
+// its slice size). The rows go in groups of kDecodeGroupRows: the three heads of each row of a group are the 16 rows of one
+// product (row 3 i + h: head h of group row i), and a block's four warps per group score 16 keys each of a 64-key round with
+// one key tile in shared memory, as fp16 (a code times its scale, rounded once): S = Q K^T on WMMA 16x16x16 (fp16 q, fp32
+// accumulation), the relative bias in fp32 from the table for the keys within kExtent of a row, the online softmax in base 2,
+// O += P V with fp16 P. A key outside a row's own slice (or past its position) is -inf. The softmax state (m, l) and the
+// output are per product row, and the four warps' parts of a slice merge in warp order at the end, so a row's bits are the
+// same whatever the window's row count, its place in the window or the other segments: a group of the block shares the tile
+// with the block's other group (NG = 2) or reads it again in a block of its own. (m, l) go out in natural log, the combine
+// kernel's.
+constexpr int kSmWarps = 4;
+constexpr int kSmThreads = kSmWarps * 32;                        // threads a group
+constexpr int kSmKeys = kSmWarps * 16;                           // keys a round
+constexpr int kSmPieces = kSmKeys * kHeadDim / 16;               // 16-code pieces of a round's K (or V)
+constexpr int kSmPLd = 16 + 8;                                   // halves a row of a warp's P
+constexpr int kGrp = kDecodeGroupRows;
+static_assert(3 * kGrp <= 16, "the product has 16 rows");
+
+__device__ __forceinline__ int dec_span_of(int n, int slices) {
+    const int units = (n + kDecodeSpanUnit * slices - 1) / (kDecodeSpanUnit * slices);
+    return (units > 1 ? units : 1) * kDecodeSpanUnit;
+}
+
+template <int NG>
+struct alignas(32) SmemDec {
+    union {
+        struct {
+            __half k[kSmKeys][kLd];
+            __half v[kSmKeys][kLd];
+        } t;
+        struct {   // after the rounds: each warp's part of the slice
+            float acc[NG][kSmWarps][16][kHeadDim];
+            float m[NG][kSmWarps][16], l[NG][kSmWarps][16];
+        } mg;
+    };
+    alignas(32) __half q[NG][16][kLd];
+    alignas(32) __half p[NG][kSmWarps][16][kSmPLd];
+    float rs[NG][16][kRel];
+    int64_t rlo[NG * kGrp], rhi[NG * kGrp];   // each row's keys in this slice (rhi < rlo: none)
+};
+
+// A round's raw cache pieces for one thread of NT: 16 INT8 codes each, K for even i and V for odd, and their fp16 scales,
+// fetched a round ahead of their use (the registers hide the global latency).
+template <int NT>
+struct DecPre {
+    static constexpr int kPer = 2 * kSmPieces / NT;
+    static_assert(2 * kSmPieces % NT == 0 && kPer % 2 == 0, "a thread's pieces alternate K and V");
+    uint4 u[kPer];
+    __half sc[kPer];
+};
+
+template <int NT>
+__device__ __forceinline__ void dec_fetch(const AttnArgs& d, const void* kc, const void* vc, DecPre<NT>& pre, int kvh, int64_t k0, int64_t lo, int64_t hi, int tid) {
+#pragma unroll
+    for (int i = 0; i < DecPre<NT>::kPer; ++i) {
+        const int c = tid + (i >> 1) * NT, isv = i & 1;
+        const int j = c / (kHeadDim / 16), col = (c % (kHeadDim / 16)) * 16;
+        const int64_t key = k0 + j;
+        pre.u[i] = make_uint4(0u, 0u, 0u, 0u);
+        pre.sc[i] = __float2half(1.f);
+        if (key >= lo && key <= hi) {
+            const uint8_t* base = static_cast<const uint8_t*>(isv ? vc : kc);
+            const size_t row = ((size_t) (key >= d.cap ? key % d.cap : key) * kKvHeads + kvh) * kKvInt8RowBytes;
+            pre.u[i] = *reinterpret_cast<const uint4*>(base + row + col);
+            pre.sc[i] = reinterpret_cast<const __half*>(base + row + kHeadDim)[col / 64];
+        }
+    }
+}
+// the pieces as fp16 in the tile: a code times its scale, rounded once (as load_tile's INT8 tiles)
+template <int NT>
+__device__ __forceinline__ void dec_store(const DecPre<NT>& pre, __half (*tk)[kLd], __half (*tv)[kLd], int tid) {
+#pragma unroll
+    for (int i = 0; i < DecPre<NT>::kPer; ++i) {
+        const int c = tid + (i >> 1) * NT, isv = i & 1;
+        const int j = c / (kHeadDim / 16), col = (c % (kHeadDim / 16)) * 16;
+        const uint32_t w[4] = {pre.u[i].x ^ 0x80808080u, pre.u[i].y ^ 0x80808080u, pre.u[i].z ^ 0x80808080u, pre.u[i].w ^ 0x80808080u};
+        const __half2 bias = __half2half2(__ushort_as_half(0x6480u)), s2 = __half2half2(pre.sc[i]);   // 1152
+        uint32_t h[8];
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+#pragma unroll
+            for (int x = 0; x < 2; ++x) {
+                const uint32_t b = __byte_perm(w[q], 0x64646464u, x ? 0x7362u : 0x5140u);
+                const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&b), bias), s2);
+                h[2 * q + x] = *reinterpret_cast<const uint32_t*>(&v);
+            }
+        __half* dst = isv ? &tv[j][col] : &tk[j][col];
+        *reinterpret_cast<uint4*>(dst) = make_uint4(h[0], h[1], h[2], h[3]);
+        *reinterpret_cast<uint4*>(dst + 8) = make_uint4(h[4], h[5], h[6], h[7]);
+    }
+}
+
+// A block takes the kvh-th key/value head, slice s of segment `seg` (the whole window: segment 0) and up to NG groups of the
+// segment's rows, from group chunk * NG. Block x = chunk * kKvHeads + kvh: a chunk's eight heads side by side.
+template <int NG>
+__global__ void __launch_bounds__(kSmThreads * NG, NG == 1 ? 2 : 1) attn_decode_v70_kernel(const AttnArgs d, const int rows, const int z,
+                                                                                           const int* slices_device, float* __restrict__ part_ml, float* __restrict__ part_acc) {
+    using namespace nvcuda;
+    constexpr int kThreads = kSmThreads * NG;
+    extern __shared__ __align__(32) unsigned char smem_raw[];
+    SmemDec<NG>& sm = *reinterpret_cast<SmemDec<NG>*>(smem_raw);
+    const int tid = threadIdx.x, ltid = tid % kSmThreads, grp = tid / kSmThreads, lane = tid & 31, w = ltid >> 5;
+    const int kvh = blockIdx.x % kKvHeads, chunk = blockIdx.x / kKvHeads, s = blockIdx.y, seg = blockIdx.z;
+    const int slices = *slices_device;
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const bk::WindowSegs& at = seg_table(d.seg);
+    const bool segmented = at.n > 0;
+    if (segmented && seg >= at.n) return;
+    const int row0 = segmented ? at.row0[seg] : 0;
+    const int seg_rows = (segmented ? at.row0[seg + 1] : rows) - row0;
+    const void* kc = segmented ? d.seg.c[seg].k : d.k_cache;
+    const void* vc = segmented ? d.seg.c[seg].v : d.v_cache;
+    const int bfirst = row0 + chunk * NG * kGrp;                     // the block's first row
+    const int nb = min(NG * kGrp, seg_rows - chunk * NG * kGrp);     // the block's rows
+    if (nb <= 0) return;
+    int64_t ulo = INT64_MAX, uhi = -1, pmin = INT64_MAX;
+    for (int i = 0; i < nb; ++i) {
+        const int p = d.pos[bfirst + i], n = p + 1, span = dec_span_of(n, slices);
+        pmin = min(pmin, (int64_t) p);
+        if ((int64_t) s * span < n) {
+            const int64_t slo = (int64_t) s * span, shi = min((int64_t) p, slo + span - 1);
+            ulo = min(ulo, slo);
+            uhi = max(uhi, shi);
+        }
+    }
+    if (uhi < 0) return;
+    const int gfirst = bfirst + grp * kGrp;                          // the group's first row
+    const int nr = max(0, min(kGrp, nb - grp * kGrp));               // the group's rows
+    for (int idx = ltid; idx < 16 * kHeadDim / 2; idx += kSmThreads) {
+        const int m = idx / (kHeadDim / 2), c = (idx % (kHeadDim / 2)) * 2, i = m / 3, hh = m % 3;
+        float2 x = make_float2(0.f, 0.f);
+        if (i < nr) x = *reinterpret_cast<const float2*>(d.q + ((size_t) (gfirst + i) * kHeads + kvh * 3 + hh) * kHeadDim + c);
+        *reinterpret_cast<__half2*>(&sm.q[grp][m][c]) = __floats2half2_rn(x.x, x.y);
+    }
+    for (int idx = ltid; idx < 16 * kRel; idx += kSmThreads) {
+        const int m = idx / kRel, t = idx % kRel, i = m / 3, hh = m % 3;
+        sm.rs[grp][m][t] = i < nr ? d.r[((size_t) (gfirst + i) * kHeads + kvh * 3 + hh) * kRel + t] : 0.f;
+    }
+    if (tid < NG * kGrp) {
+        int64_t lo = 0, hi = -1;
+        if (tid < nb) {
+            const int p = d.pos[bfirst + tid], n = p + 1, span = dec_span_of(n, slices);
+            if ((int64_t) s * span < n) {
+                lo = (int64_t) s * span;
+                hi = min((int64_t) p, lo + span - 1);
+            }
+        }
+        sm.rlo[tid] = lo;
+        sm.rhi[tid] = hi;
+    }
+    const int r0 = (lane & 1) + 8 * ((lane >> 2) & 1) + 4 * ((lane >> 4) & 1);   // the lane's product rows: r0 (a) and r0 + 2 (b)
+    int64_t pos_[2] = {-1, -1}, slo_[2] = {0, 0}, shi_[2] = {-1, -1};
+#pragma unroll
+    for (int x = 0; x < 2; ++x) {
+        const int i = (r0 + 2 * x) / 3;
+        if (i < nr) {
+            const int p = d.pos[gfirst + i], n = p + 1, span = dec_span_of(n, slices);
+            pos_[x] = p;
+            if ((int64_t) s * span < n) {
+                slo_[x] = (int64_t) s * span;
+                shi_[x] = min((int64_t) p, slo_[x] + span - 1);
+            }
+        }
+    }
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> fo[kHeadDim / 16];
+#pragma unroll
+    for (int n = 0; n < kHeadDim / 16; ++n) wmma::fill_fragment(fo[n], 0.0f);
+    float m_a = -INFINITY, m_b = -INFINITY, l_a = 0.f, l_b = 0.f;
+    const float scale2 = d.scale * kLog2e;
+    __half(*pw)[kSmPLd] = sm.p[grp][w];
+    __syncthreads();   // the queries and the rows' slices are written
+    const auto next_round = [&](int64_t k) {
+        for (; k <= uhi; k += kSmKeys) {
+            bool any = false;
+            for (int i = 0; i < nb; ++i) any = any || (k + kSmKeys - 1 >= sm.rlo[i] && k <= sm.rhi[i]);
+            if (any) break;
+        }
+        return k;
+    };
+    int64_t k0 = next_round(ulo / kSmKeys * kSmKeys);
+    DecPre<kThreads> pre;
+    if (k0 <= uhi) dec_fetch<kThreads>(d, kc, vc, pre, kvh, k0, ulo, uhi, tid);
+    while (k0 <= uhi) {
+        __syncthreads();   // the previous round is done with
+        dec_store<kThreads>(pre, sm.t.k, sm.t.v, tid);
+        __syncthreads();
+        const int64_t kn = next_round(k0 + kSmKeys);
+        if (kn <= uhi) dec_fetch<kThreads>(d, kc, vc, pre, kvh, kn, ulo, uhi, tid);   // in flight while this round is worked
+        const int64_t wk0 = k0 + 16 * w;   // the warp's 16 keys
+        bool live = false;
+        for (int i = 0; i < nr; ++i) live = live || (wk0 + 15 >= sm.rlo[grp * kGrp + i] && wk0 <= sm.rhi[grp * kGrp + i]);
+        if (live) {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> fs, fs1;
+            wmma::fill_fragment(fs, 0.0f);
+            wmma::fill_fragment(fs1, 0.0f);
+#pragma unroll
+            for (int kk = 0; kk < kHeadDim; kk += 32) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa, fa1;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb, fb1;
+                wmma::load_matrix_sync(fa, &sm.q[grp][0][kk], kLd);
+                wmma::load_matrix_sync(fb, &sm.t.k[16 * w][kk], kLd);
+                wmma::load_matrix_sync(fa1, &sm.q[grp][0][kk + 16], kLd);
+                wmma::load_matrix_sync(fb1, &sm.t.k[16 * w][kk + 16], kLd);
+                wmma::mma_sync(fs, fa, fb, fs);
+                wmma::mma_sync(fs1, fa1, fb1, fs1);
+            }
+            const bool in_reach = pmin - (wk0 + 15) < kExtent;   // some row's keys here are within the bias's reach (its smallest position is nearest)
+            float mx_a = m_a, mx_b = m_b;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int x = (e & 2) ? 1 : 0, j = r0 + (e & 2);
+                const int64_t key = wk0 + acc_col70(lane, e);
+                float v = (fs.x[e] + fs1.x[e]) * scale2;
+                if (in_reach) {
+                    const int64_t dist = pos_[x] - key;
+                    if (dist >= 0 && dist < kExtent) {
+                        float b = 0.f;
+#pragma unroll
+                        for (int t = 0; t < kRel; ++t) b = fmaf(sm.rs[grp][j][t], __ldg(d.rel_table + (size_t) t * kExtent + dist), b);
+                        v = fmaf(b, kLog2e, v);
+                    }
+                }
+                v = (key < slo_[x] || key > shi_[x]) ? -INFINITY : v;
+                fs.x[e] = v;
+                if (x) mx_b = fmaxf(mx_b, v);
+                else mx_a = fmaxf(mx_a, v);
+            }
+            mx_a = fmaxf(mx_a, __shfl_xor_sync(0xffffffffu, mx_a, 2));
+            mx_a = fmaxf(mx_a, __shfl_xor_sync(0xffffffffu, mx_a, 8));
+            mx_b = fmaxf(mx_b, __shfl_xor_sync(0xffffffffu, mx_b, 2));
+            mx_b = fmaxf(mx_b, __shfl_xor_sync(0xffffffffu, mx_b, 8));
+            const float ca = mx_a == -INFINITY ? 1.f : exp2f(m_a - mx_a), cb = mx_b == -INFINITY ? 1.f : exp2f(m_b - mx_b);
+            m_a = mx_a;
+            m_b = mx_b;
+            __syncwarp();   // the previous round's P is read
+            float ps_a = 0.f, ps_b = 0.f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float v = fs.x[e];
+                const float pr = v == -INFINITY ? 0.f : exp2f(v - ((e & 2) ? m_b : m_a));
+                if (e & 2) ps_b += pr;
+                else ps_a += pr;
+                pw[r0 + (e & 2)][acc_col70(lane, e)] = __float2half_rn(pr);
+            }
+            l_a = l_a * ca + ps_a;
+            l_b = l_b * cb + ps_b;
+            if (__any_sync(0xffffffffu, ca != 1.f || cb != 1.f)) {   // a multiply by one changes no bit
+#pragma unroll
+                for (int n = 0; n < kHeadDim / 16; ++n)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) fo[n].x[e] *= (e & 2) ? cb : ca;
+            }
+            __syncwarp();
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fp;
+            wmma::load_matrix_sync(fp, &pw[0][0], kSmPLd);
+#pragma unroll
+            for (int n = 0; n < kHeadDim / 16; ++n) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fv;
+                wmma::load_matrix_sync(fv, &sm.t.v[16 * w][n * 16], kLd);
+                wmma::mma_sync(fo[n], fp, fv, fo[n]);
+            }
+        }
+        k0 = kn;
+    }
+    // the warps' parts of the slice, merged in warp order
+    l_a += __shfl_xor_sync(0xffffffffu, l_a, 2);
+    l_a += __shfl_xor_sync(0xffffffffu, l_a, 8);
+    l_b += __shfl_xor_sync(0xffffffffu, l_b, 2);
+    l_b += __shfl_xor_sync(0xffffffffu, l_b, 8);
+    __syncthreads();   // the rounds are done with the tiles: the merge takes their place
+#pragma unroll
+    for (int n = 0; n < kHeadDim / 16; ++n) wmma::store_matrix_sync(&sm.mg.acc[grp][w][0][n * 16], fo[n], kHeadDim, wmma::mem_row_major);
+    if ((lane & 2) == 0 && ((lane >> 3) & 1) == 0) {
+        sm.mg.m[grp][w][r0] = m_a;
+        sm.mg.m[grp][w][r0 + 2] = m_b;
+        sm.mg.l[grp][w][r0] = l_a;
+        sm.mg.l[grp][w][r0 + 2] = l_b;
+    }
+    __syncthreads();
+    for (int t = ltid; t < 3 * nr * kHeadDim; t += kSmThreads) {
+        const int m = t / kHeadDim, dd = t % kHeadDim, i = m / 3, hh = m % 3;
+        if (sm.rhi[grp * kGrp + i] < sm.rlo[grp * kGrp + i]) continue;
+        float mm = -INFINITY;
+        for (int ww = 0; ww < kSmWarps; ++ww) mm = fmaxf(mm, sm.mg.m[grp][ww][m]);
+        float ll = 0.f, aa = 0.f;
+        for (int ww = 0; ww < kSmWarps; ++ww) {
+            if (sm.mg.m[grp][ww][m] == -INFINITY) continue;
+            const float f = exp2f(sm.mg.m[grp][ww][m] - mm);
+            ll = fmaf(sm.mg.l[grp][ww][m], f, ll);
+            aa = fmaf(sm.mg.acc[grp][ww][m][dd], f, aa);
+        }
+        const size_t slot = ((size_t) (gfirst + i) * kHeads + kvh * 3 + hh) * z + s;
+        part_acc[slot * kHeadDim + dd] = aa;
+        if (dd == 0) {
+            part_ml[slot * 2] = mm * 0.6931471805599453f;
+            part_ml[slot * 2 + 1] = ll;
+        }
+    }
+}
+
+// (Lapilli) BASALT_INK_DECODE_V70=0 disables tensor-core decode (read once)
+bool decode_v70_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_INK_DECODE_V70");
+        return !(e != nullptr && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+
 }  // namespace
 
 void attention_prompt(const AttnPromptArgs& a, int rows, float* out, void* stream) {
     if (rows <= 0) return;
     cudaStream_t s = (cudaStream_t) stream;
-    if (prompt_v70() && !a.int8) {   // (Lapilli) a V100: the tensor-core kernel (attn_prompt_v70_kernel), fp16 and E4M3 caches
+    if (prompt_v70() && (!a.int8 || prompt_int8_v70())) {   // (Lapilli) a V100: the tensor-core kernel (attn_prompt_v70_kernel), fp16, E4M3 and INT8 caches
         const dim3 grid70((unsigned) ((rows + kPos70 - 1) / kPos70), kKvHeads);
         static bool sized70[kOptInDevices] = {};
         if (bool& z = sized70[opt_in_device()]; !z) {
             cudaFuncSetAttribute(attn_prompt_v70_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem70));
+            cudaFuncSetAttribute(attn_prompt_v70_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem70));
             cudaFuncSetAttribute(attn_prompt_v70_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem70));
             z = true;
         }
-        if (a.fp8) attn_prompt_v70_kernel<true><<<grid70, kThreads70, sizeof(Smem70), s>>>(a, rows, out);
+        if (a.int8) attn_prompt_v70_kernel<false, true><<<grid70, kThreads70, sizeof(Smem70), s>>>(a, rows, out);
+        else if (a.fp8) attn_prompt_v70_kernel<true><<<grid70, kThreads70, sizeof(Smem70), s>>>(a, rows, out);
         else attn_prompt_v70_kernel<false><<<grid70, kThreads70, sizeof(Smem70), s>>>(a, rows, out);
         check("attention_prompt (V100)");
         return;
@@ -992,6 +1323,55 @@ void attention_prompt(const AttnPromptArgs& a, int rows, float* out, void* strea
     else if (a.fp8) attn_prompt_kernel<KvKind::Fp8><<<grid, kThreads, sizeof(Smem<KvKind::Fp8>), s>>>(a, rows, out);
     else attn_prompt_kernel<KvKind::F16><<<grid, kThreads, sizeof(Smem<KvKind::F16>), s>>>(a, rows, out);
     check("attention_prompt");
+}
+
+// The segments of a call and the most rows of one (attn.cu's launch sizing for a batch window: the host's table, or the
+// device's with the count and the bound the session gives).
+static void decode_shape(const AttnArgs& a, int rows, int& nseg, int& max_rows) {
+    if (a.seg.at_d != nullptr) {
+        nseg = a.seg.n_segs > 0 ? a.seg.n_segs : std::min(rows, (int) bk::kWindowSegsMax);
+        max_rows = a.seg.max_seg_rows > 0 ? a.seg.max_seg_rows
+                                          : (a.seg.n_segs > 0 ? std::min(kDecodeRows, std::max(1, rows - (a.seg.n_segs - 1))) : std::min(rows, kDecodeRows));
+    } else if (a.seg.at.n > 0) {
+        nseg = a.seg.at.n;
+        max_rows = 1;
+        for (int k = 0; k < nseg; ++k) max_rows = std::max(max_rows, a.seg.at.row0[k + 1] - a.seg.at.row0[k]);
+    } else {
+        nseg = 1;
+        max_rows = rows;
+    }
+}
+
+bool attention_decode_v70_applies(const AttnArgs& a, int rows) {
+    if (!(decode_v70_on() && prompt_v70() && a.int8 && a.window == 0 && rows > 0)) return false;
+    int nseg, max_rows;
+    decode_shape(a, rows, nseg, max_rows);
+    return rows <= (a.seg.at.n > 0 || a.seg.at_d != nullptr ? kBatchRows : kDecodeRows) && max_rows <= kDecodeRows;
+}
+
+bool attention_decode_partials_v70(const AttnArgs& a, int rows, int z, float* part_ml, float* part_acc, void* stream) {
+    if (!attention_decode_v70_applies(a, rows)) return false;
+    static bool sized[kOptInDevices] = {};
+    if (bool& done = sized[opt_in_device()]; !done) {
+        cudaFuncSetAttribute(attn_decode_v70_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(SmemDec<1>));
+        cudaFuncSetAttribute(attn_decode_v70_kernel<1>, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
+        cudaFuncSetAttribute(attn_decode_v70_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(SmemDec<2>));
+        cudaFuncSetAttribute(attn_decode_v70_kernel<2>, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
+        done = true;
+    }
+    int nseg, max_rows;
+    decode_shape(a, rows, nseg, max_rows);
+    const int* slices = attention_decode_int8_slices_device();
+    const int groups = (max_rows + kGrp - 1) / kGrp;
+    cudaStream_t s = (cudaStream_t) stream;
+    if (groups == 1)
+        bk::launch_pdl(attn_decode_v70_kernel<1>, dim3(kKvHeads, (unsigned) z, (unsigned) nseg), dim3(kSmThreads), sizeof(SmemDec<1>), s, a, rows, z,
+                       slices, part_ml, part_acc);
+    else
+        bk::launch_pdl(attn_decode_v70_kernel<2>, dim3((unsigned) (kKvHeads * ((groups + 1) / 2)), (unsigned) z, (unsigned) nseg), dim3(2 * kSmThreads),
+                       sizeof(SmemDec<2>), s, a, rows, z, slices, part_ml, part_acc);
+    check("attention_decode (V100 tensor cores)");
+    return true;
 }
 
 }  // namespace basalt::models::inkling2

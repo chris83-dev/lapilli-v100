@@ -30,6 +30,7 @@
 #include <map>
 #include <mutex>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -700,11 +701,13 @@ void test_attention() {
 
 // (Lapilli, V100) attn_rows_kernel: a decode window's rows of a full visit share each tile's loads. Against each row alone
 // (attn_split_kernel): the fp32 output and the gated q8_1 blocks bitwise, for windows of 2 to 8 rows at a short context,
-// mid-tile, across a slice-size step (every 8192 keys: two classes of rows in one block) and at 64K keys, fp16 and E4M3
-// caches; a row's bits under a larger launch bound; then a window's time at 64K keys against its rows one by one.
+// mid-tile, across a slice-size step (every 8192 keys: two classes of rows in one block) and at 64K keys, fp16, E4M3 and
+// INT8 caches; a row's bits under a larger launch bound; then a window's time at 64K keys against its rows one by one.
+// On V100 the INT8 windows run the tensor-core decode kernel by default, bitwise the same as each row alone.
 void test_attention_rows() {
     struct Case { int p0, R; };
-    const Case cases[] = {{3, 2}, {40, 5}, {2995, 4}, {8189, 4}, {8190, 8}, {16380, 6}, {65530, 8}, {65532, 4}};
+    const Case cases[] = {{3, 2}, {40, 5}, {2995, 4}, {8189, 4}, {8190, 8}, {16380, 6}, {65530, 8}, {65532, 4},
+                          {65531, 2}, {65531, 3}, {65531, 5}};
     uint64_t x = 0x9E3779B97F4A7C15ull;
     const auto next = [&x] {   // xorshift64*: the caches of 64K keys are 67M values a side
         x ^= x >> 12;
@@ -712,14 +715,17 @@ void test_attention_rows() {
         x ^= x >> 27;
         return x * 0x2545F4914F6CDD1Dull;
     };
-    for (int fp8 = 0; fp8 < 2; ++fp8)
+    for (const Kv kv : {kF16, kE4M3, kI8})
         for (const Case& c : cases) {
             const int R = c.R, p0 = c.p0;
             const int64_t cap = p0 + R + 1;
             const size_t cells = (size_t) cap * kKvHeads * kHeadDim;
             // finite values of 2^-4 .. 4 with a random sign: fp16 codes, or E4M3 codes (exponent 3..8, never NaN)
             void *dk = nullptr, *dv = nullptr;
-            if (fp8) {
+            if (kv == kI8) {
+                dk = dev(kv_rows(kI8, (size_t) cap * kKvHeads, 0.3f));
+                dv = dev(kv_rows(kI8, (size_t) cap * kKvHeads, 0.3f));
+            } else if (kv == kE4M3) {
                 std::vector<uint8_t> k8(cells), v8(cells);
                 for (size_t i = 0; i < cells; ++i) {
                     const uint64_t r = next();
@@ -748,7 +754,7 @@ void test_attention_rows() {
             const size_t row_f = (size_t) kHeads * kHeadDim, row_b = row_f / 32 * 36;
             AttnArgs a;
             a.q = dq; a.r = drs; a.sink = dsink; a.rel_table = dt; a.pos = dpos; a.k_cache = dk; a.v_cache = dv; a.cap = cap;
-            a.fp8 = fp8 != 0;
+            kv_set(kv, a);
             a.window = 0;
             a.gate = dgate + kOffGate;
             a.gate_ld = kProjQ;
@@ -778,7 +784,7 @@ void test_attention_rows() {
             bool finite = true;
             for (float v : got) finite = finite && std::isfinite(v);
             char tag[96];
-            std::snprintf(tag, sizeof tag, "attention rows (%s, %d rows at %d)", fp8 ? "E4M3" : "fp16", R, p0);
+            std::snprintf(tag, sizeof tag, "attention rows (%s, %d rows at %d)", kv == kI8 ? "INT8" : kv == kE4M3 ? "E4M3" : "fp16", R, p0);
             same_bits(tag, alone.data(), got.data(), got.size() * 4);
             same_bits("  its q8_1 blocks", alone8.data(), got8.data(), got8.size());
             if (!finite) {
@@ -804,7 +810,7 @@ void test_attention_rows() {
                         attention_decode(one, 1, max_keys, scr, out1, nullptr);
                     }
                 }, 20);
-                const double bytes = (double) max_keys * kKvHeads * kHeadDim * (fp8 ? 1 : 2) * 2;
+                const double bytes = (double) max_keys * kKvHeads * kv_bytes(kv) * 2;
                 std::printf("  %.1f us the window (%.0f GB/s of K and V read once); attn_split_kernel %.1f us in one launch, %.1f us"
                             " its rows one by one\n", us, bytes / us / 1e3, us_split, us1);
             }
@@ -816,6 +822,231 @@ void test_attention_rows() {
                 ++failures;
             }
         }
+}
+
+// (Lapilli, V100) INT8 decode windows on the tensor cores: a row's attention output (the fp32 row, its gated q8_1 blocks and
+// the slices' partials) must not depend on its window's row count, its place in the window, or the other conversations' rows
+// of a batch window. Every row is first run alone (a window of one row), then in solo windows of 1 to 16 rows at several
+// places, and in batch windows of 2 to 8 conversations (each with its own cache and key count, the segment table on the host
+// and on the device).
+std::vector<uint8_t> i8_cache(size_t head_rows, uint64_t seed) {   // random INT8 codes (-127..127) and fp16 scales of about 0.3 / 127
+    std::vector<uint8_t> b(head_rows * kKvInt8RowBytes, 0);
+    uint64_t x = seed * 0x9E3779B97F4A7C15ull + 1;
+    const auto next = [&x] {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        return x * 0x2545F4914F6CDD1Dull;
+    };
+    for (size_t i = 0; i < head_rows; ++i) {
+        uint8_t* r = &b[i * kKvInt8RowBytes];
+        for (int d = 0; d < kHeadDim; d += 8) {
+            const uint64_t v = next();
+            for (int j = 0; j < 8; ++j) r[d + j] = (uint8_t) (int8_t) ((int) ((v >> (8 * j)) % 255) - 127);
+        }
+        for (int g = 0; g < 2; ++g) {
+            const uint16_t h = f2h(0.0012f + 0.0024f * (float) (next() >> 40) * (1.f / 16777216.f));
+            std::memcpy(r + kHeadDim + 2 * g, &h, 2);
+        }
+    }
+    return b;
+}
+
+struct DecodeRows {   // what a decode call gives for its rows
+    std::vector<float> out;
+    std::vector<uint8_t> q8;
+    std::vector<float> ml, acc;   // the slices' (m, l) and acc: [row][head][z]
+};
+
+struct DecodeBed {   // the rows' inputs [rows][...] and the call's buffers
+    int rows = 0;
+    float *q = nullptr, *r = nullptr, *sink = nullptr, *table = nullptr, *gate = nullptr;
+    int* pos = nullptr;
+    void* scr = nullptr;
+    float* out = nullptr;
+    uint8_t* q8 = nullptr;
+    static constexpr size_t row_f = (size_t) kHeads * kHeadDim, row_b = row_f / 32 * 36;
+    DecodeBed(const std::vector<int>& p) : rows((int) p.size()) {
+        q = dev(randn((size_t) rows * row_f, 0.3f));
+        r = dev(randn((size_t) rows * kHeads * kRel, 1.0f));
+        sink = dev(randn((size_t) rows * kHeads, 2.0f));
+        table = dev(randn((size_t) kRel * kExtent, 0.3f));
+        gate = dev(randn((size_t) rows * kProjQ, 1.5f));
+        pos = dev(p);
+        scr = zeros<uint8_t>(attention_decode_scratch(rows, 1 << 20));
+        out = zeros<float>((size_t) rows * row_f);
+        q8 = zeros<uint8_t>((size_t) rows * row_b);
+    }
+    ~DecodeBed() {
+        for (void* p : {(void*) q, (void*) r, (void*) sink, (void*) table, (void*) gate, (void*) pos, scr, (void*) out, (void*) q8}) cudaFree(p);
+    }
+    // the arguments of rows first .. first + n - 1 over the given caches
+    AttnArgs args(int first, const void* k, const void* v, int64_t cap) const {
+        AttnArgs a;
+        a.q = q + (size_t) first * row_f; a.r = r + (size_t) first * kHeads * kRel; a.sink = sink + (size_t) first * kHeads;
+        a.rel_table = table; a.pos = pos + first; a.k_cache = k; a.v_cache = v; a.cap = cap; a.int8 = true; a.window = 0;
+        a.gate = gate + (size_t) first * kProjQ + kOffGate; a.gate_ld = kProjQ;
+        a.q8 = q8;
+        return a;
+    }
+    DecodeRows run(const AttnArgs& a, int n, int64_t max_keys) const {
+        const int z = (int) std::min<int64_t>(kDecodeMaxSplits, std::max<int64_t>(1, (max_keys + kDecodeSpanUnit - 1) / kDecodeSpanUnit));
+        cudaMemset(scr, 0, attention_decode_scratch(rows, 1 << 20));
+        cudaMemset(q8, 0, (size_t) rows * row_b);
+        attention_decode(a, n, max_keys, scr, out, nullptr);
+        cudaDeviceSynchronize();
+        DecodeRows d;
+        d.out = host(out, (size_t) n * row_f);
+        d.q8 = host(q8, (size_t) n * row_b);
+        const float* ml = static_cast<const float*>(scr);
+        d.ml = host(ml, (size_t) n * kHeads * z * 2);
+        d.acc = host(ml + (size_t) n * kHeads * z * 2, (size_t) n * kHeads * z * kHeadDim);
+        return d;
+    }
+};
+// row i of `d` against row j of `ref`
+bool same_row(const DecodeRows& d, int i, const DecodeRows& ref, int j, int z) {
+    const size_t pm = (size_t) kHeads * z * 2, pa = (size_t) kHeads * z * kHeadDim;
+    return !std::memcmp(&d.out[i * DecodeBed::row_f], &ref.out[j * DecodeBed::row_f], DecodeBed::row_f * 4) &&
+           !std::memcmp(&d.q8[i * DecodeBed::row_b], &ref.q8[j * DecodeBed::row_b], DecodeBed::row_b) &&
+           !std::memcmp(&d.ml[i * pm], &ref.ml[j * pm], pm * 4) && !std::memcmp(&d.acc[i * pa], &ref.acc[j * pa], pa * 4);
+}
+DecodeRows join_rows(const std::vector<DecodeRows>& v) {
+    DecodeRows d;
+    for (const DecodeRows& x : v) {
+        d.out.insert(d.out.end(), x.out.begin(), x.out.end());
+        d.q8.insert(d.q8.end(), x.q8.begin(), x.q8.end());
+        d.ml.insert(d.ml.end(), x.ml.begin(), x.ml.end());
+        d.acc.insert(d.acc.end(), x.acc.begin(), x.acc.end());
+    }
+    return d;
+}
+
+void test_decode_invariance() {
+    {
+        AttnArgs probe;
+        probe.int8 = true;
+        if (!attention_decode_v70_applies(probe, 1)) {
+            std::printf("decode window invariance: skipped (the tensor-core decode is off)\n");
+            return;
+        }
+    }
+    // solo windows: the rows of one conversation at depths from short to past 64K keys, across slice-size steps (8192 keys)
+    for (const int p0 : {0, 40, 2995, 8185, 16380, 65520, 65530, 70000}) {
+        const int64_t cap = p0 + kDecodeRows, max_keys = p0 + kDecodeRows;
+        const int z = (int) std::min<int64_t>(kDecodeMaxSplits, std::max<int64_t>(1, (max_keys + kDecodeSpanUnit - 1) / kDecodeSpanUnit));
+        std::vector<int> pos(kDecodeRows);
+        for (int i = 0; i < kDecodeRows; ++i) pos[i] = p0 + i;
+        void* dk = dev(i8_cache((size_t) cap * kKvHeads, 2 * p0 + 1));
+        void* dv = dev(i8_cache((size_t) cap * kKvHeads, 2 * p0 + 2));
+        const DecodeBed bed(pos);
+        std::vector<DecodeRows> alone;
+        for (int i = 0; i < kDecodeRows; ++i) alone.push_back(bed.run(bed.args(i, dk, dv, cap), 1, max_keys));
+        const DecodeRows ref = join_rows(alone);
+        int windows = 0, bad = 0, bad_rows = -1, bad_first = -1;
+        for (int R = 1; R <= kDecodeRows; ++R)
+            for (const int first : std::set<int>{0, (kDecodeRows - R) / 2, kDecodeRows - R}) {
+                const DecodeRows d = bed.run(bed.args(first, dk, dv, cap), R, max_keys);
+                ++windows;
+                bool ok = true;
+                for (int i = 0; i < R; ++i) ok = ok && same_row(d, i, ref, first + i, z);
+                if (!ok && !bad++) {
+                    bad_rows = R;
+                    bad_first = first;
+                }
+            }
+        char tag[96];
+        std::snprintf(tag, sizeof tag, "decode windows (INT8, rows at %d)", p0);
+        if (bad) std::printf("%-46s FAIL (%d of %d windows differ from the rows alone; first: %d rows from row %d)\n", tag, bad, windows, bad_rows, bad_first);
+        else std::printf("%-46s bitwise = each row alone (%d windows of 1-16 rows: fp32, q8_1, partials)\n", tag, windows);
+        failures += bad != 0;
+        cudaFree(dk);
+        cudaFree(dv);
+    }
+    // batch windows: S conversations, each its own cache and key count, the segment table on the host (at) and on the device (at_d)
+    constexpr int kTpat[8] = {1, 3, 2, 5, 9, 1, 16, 4};
+    for (const bool deep : {false, true}) {
+        const int64_t cap = deep ? 70000 : 9100;
+        const int p0s[8] = {deep ? 65500 : 7, 300, deep ? 69000 : 9000, deep ? 5 : 128, deep ? 40000 : 8189, deep ? 8190 : 1,
+                            deep ? 66000 : 4096, deep ? 16384 : 2995};
+        void *dk[8], *dv[8];
+        for (int i = 0; i < 8; ++i) {
+            dk[i] = dev(i8_cache((size_t) cap * kKvHeads, 100 + 2 * i + (deep ? 50 : 0)));
+            dv[i] = dev(i8_cache((size_t) cap * kKvHeads, 101 + 2 * i + (deep ? 50 : 0)));
+        }
+        for (int S = 2; S <= 8; ++S) {
+            std::vector<int> pos, row0{0}, T(S), first(S);
+            int64_t max_keys = 1;
+            for (int i = 0; i < S; ++i) {
+                T[i] = kTpat[(i + S) % 8];
+                first[i] = p0s[(i * 3 + S) % 8];
+                for (int t = 0; t < T[i]; ++t) pos.push_back(first[i] + t);
+                row0.push_back((int) pos.size());
+                max_keys = std::max<int64_t>(max_keys, first[i] + T[i]);
+            }
+            const int z = (int) std::min<int64_t>(kDecodeMaxSplits, std::max<int64_t>(1, (max_keys + kDecodeSpanUnit - 1) / kDecodeSpanUnit));
+            const int R = (int) pos.size();
+            const DecodeBed bed(pos);
+            std::vector<DecodeRows> alone;   // each row alone over its conversation's cache
+            for (int i = 0; i < S; ++i)
+                for (int t = 0; t < T[i]; ++t) alone.push_back(bed.run(bed.args(row0[i] + t, dk[(i + S) % 8], dv[(i + S) % 8], cap), 1, max_keys));
+            const DecodeRows ref = join_rows(alone);
+            for (const bool on_device : {false, true}) {
+                AttnArgs a = bed.args(0, dk[S % 8], dv[S % 8], cap);
+                bk::WindowSegs ws;
+                ws.n = S;
+                for (int i = 0; i <= S; ++i) ws.row0[i] = row0[i];
+                for (int i = 0; i < S; ++i) {
+                    a.seg.c[i].k = dk[(i + S) % 8];
+                    a.seg.c[i].v = dv[(i + S) % 8];
+                }
+                bk::WindowSegs* wd = nullptr;
+                if (on_device) {
+                    wd = dev(std::vector<bk::WindowSegs>{ws});
+                    a.seg.at_d = wd;
+                    a.seg.n_segs = S;
+                    a.seg.max_seg_rows = *std::max_element(T.begin(), T.end());
+                } else {
+                    a.seg.at = ws;
+                }
+                char tag[96];
+                std::snprintf(tag, sizeof tag, "decode batch (INT8, %d convs, %s, %s)", S, deep ? "to 70K keys" : "to 9K keys", on_device ? "table on device" : "table on host");
+                if (!attention_decode_v70_applies(a, R)) {
+                    std::printf("%-46s FAIL (the tensor-core decode does not take the batch window)\n", tag);
+                    ++failures;
+                } else {
+                    const DecodeRows d = bed.run(a, R, max_keys);
+                    int bad = 0;
+                    for (int g = 0; g < R; ++g) bad += !same_row(d, g, ref, g, z);
+                    if (bad) std::printf("%-46s FAIL (%d of %d rows differ from the row alone)\n", tag, bad, R);
+                    else std::printf("%-46s bitwise = each row alone (%d rows: fp32, q8_1, partials)\n", tag, R);
+                    failures += bad != 0;
+                }
+                cudaFree(wd);
+            }
+        }
+        for (int i = 0; i < 8; ++i) {
+            cudaFree(dk[i]);
+            cudaFree(dv[i]);
+        }
+    }
+}
+
+// The time of a decode window of 1 to 16 rows at 64K keys (full INT8 visit, one conversation).
+void bench_decode_windows() {
+    const int64_t keys = 65536;
+    void* dk = dev(i8_cache((size_t) keys * kKvHeads, 7));
+    void* dv = dev(i8_cache((size_t) keys * kKvHeads, 8));
+    for (const int R : {1, 2, 5, 6, 8, 9, 12, 16}) {
+        std::vector<int> pos(R);
+        for (int i = 0; i < R; ++i) pos[i] = (int) keys - R + i;
+        const DecodeBed bed(pos);
+        const AttnArgs a = bed.args(0, dk, dv, keys);
+        const double us = time_us([&] { attention_decode(a, R, keys, bed.scr, bed.out, nullptr); }, 100);
+        std::printf("  decode window bench (INT8, 64K keys): %2d rows %7.1f us a call (%.0f windows/s)\n", R, us, 1e6 / us);
+    }
+    cudaFree(dk);
+    cudaFree(dv);
 }
 
 // (Lapilli, V100) the drafter's V100 products (native_q8_0_mmvq over Q8_0 blocks, 8 columns) against the same weights in
@@ -2549,7 +2780,7 @@ void test_batch_window() {
             }
             char tag[96];
             std::snprintf(tag, sizeof tag, "batch window: attention (%s%s)", window ? "window" : "full", kv_tag(kv));
-            std::printf("%-46s %s\n", tag, same ? "bitwise = each conversation alone" : "FAIL");
+            std::printf("%-46s %s\n", tag, !same ? "FAIL" : "bitwise = each conversation alone");
             failures += !same;
             print_hash("q8_1 output", q8b);
         }
@@ -2883,11 +3114,19 @@ int main(int argc, char** argv) {
         bench_projection_l2();
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--decode-windows") == 0) {   // the decode windows' invariance and time alone
+        test_decode_invariance();
+        bench_decode_windows();
+        std::printf("inkling2_kernels_parity --decode-windows: %d failures\n", failures);
+        return failures ? 1 : 0;
+    }
     test_mix();
     test_ctrl();
     test_prepare();
     test_attention();
     test_attention_rows();
+    test_decode_invariance();
+    bench_decode_windows();
     test_q8_blocks_vs_planes();
     test_post_conv();
     test_experts();

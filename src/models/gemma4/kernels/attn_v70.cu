@@ -66,8 +66,9 @@ struct PromptCfg {
     static_assert(sizeof(Smem) <= 98304, "a V100's dynamic shared memory");
 };
 
-template <int HD>
-__global__ void __launch_bounds__(PromptCfg<HD>::NTH, 1) prompt_v70_kernel(PromptV70 a, int rows) {
+// (v0.13) POOL: the KV pool's strides (p.cs, p.vcs) read; false (no pool, the only case under Windows) the v0.12 reads exactly
+template <int HD, bool POOL>
+__global__ void __launch_bounds__(PromptCfg<HD>::NTH, 1) prompt_v70_kernel(PromptV70 a, int rows, KvStrides p) {
     using C = PromptCfg<HD>;
     constexpr int KT = C::KT, LD = C::LD, NDF = C::NDF, LPT = C::LPT, CPR = C::CPR, DS = C::DS;
     extern __shared__ __align__(32) unsigned char smem_raw[];
@@ -108,12 +109,14 @@ __global__ void __launch_bounds__(PromptCfg<HD>::NTH, 1) prompt_v70_kernel(Promp
     uint4 fk[LPT], fv[LPT];               // the next tile's K and V
     const auto fetch = [&](int ti, bool v_too) {
         const __half* base = v_too ? a.v : a.k;
-        const int64_t cs = v_too ? a.vcs : a.cs;   // (v0.13) with the KV pool a position's cells sit side by side
 #pragma unroll
         for (int u = 0; u < LPT; ++u) {
             const int key = ti * KT + cell_t + CSTEP * u;
             uint4 w = make_uint4(0, 0, 0, 0);
-            if (key >= kmin && key <= kmax) w = *reinterpret_cast<const uint4*>(base + kv_elem(cs, key % cap, a.n_kv, kvh, HD, 2) + d8);
+            if (key >= kmin && key <= kmax) {
+                if constexpr (POOL) w = *reinterpret_cast<const uint4*>(base + kv_elem(v_too ? p.vcs : p.cs, key % cap, a.n_kv, kvh, HD, 2) + d8);
+                else w = *reinterpret_cast<const uint4*>(base + ((size_t) (key % cap) * a.n_kv + kvh) * HD + d8);   // the v0.12 read
+            }
             if (v_too) fv[u] = w;
             else fk[u] = w;
         }
@@ -263,11 +266,12 @@ __global__ void __launch_bounds__(PromptCfg<HD>::NTH, 1) prompt_v70_kernel(Promp
 }
 
 template <int HD>
-void launch_prompt(const PromptV70& a, int rows, cudaStream_t st) {
+void launch_prompt(const PromptV70& a, int rows, cudaStream_t st, KvStrides p) {
     using C = PromptCfg<HD>;
     const int PB = C::ROWS / (a.n_head / a.n_kv);
-    cudaFuncSetAttribute(prompt_v70_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(typename C::Smem));
-    prompt_v70_kernel<HD><<<dim3((unsigned) ((rows + PB - 1) / PB), (unsigned) a.n_kv), C::NTH, sizeof(typename C::Smem), st>>>(a, rows);
+    const auto kernel = p.cs || p.vcs ? prompt_v70_kernel<HD, true> : prompt_v70_kernel<HD, false>;   // (v0.13)
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(typename C::Smem));
+    kernel<<<dim3((unsigned) ((rows + PB - 1) / PB), (unsigned) a.n_kv), C::NTH, sizeof(typename C::Smem), st>>>(a, rows, p);
 }
 
 // ---------------------------------------------------------------- a decode window
@@ -295,8 +299,8 @@ struct DecCfg {
     static_assert(sizeof(Smem) <= 98304, "a V100's dynamic shared memory");
 };
 
-template <int HD, bool ONE>
-__global__ void __launch_bounds__(DecCfg<HD, ONE>::NTH) decode_v70_kernel(DecodeV70 a, int rows, int splits) {
+template <int HD, bool ONE, bool POOL>   // (v0.13) POOL: as prompt_v70_kernel's
+__global__ void __launch_bounds__(DecCfg<HD, ONE>::NTH) decode_v70_kernel(DecodeV70 a, int rows, int splits, KvStrides p) {
     using C = DecCfg<HD, ONE>;
     constexpr int KT = C::KT, LD = C::LD, NW = C::NW, NTH = C::NTH, LPT = C::LPT, CPR = C::CPR, NDF = C::NDF, H = C::H;
     extern __shared__ __align__(32) unsigned char smem_raw[];
@@ -342,7 +346,9 @@ __global__ void __launch_bounds__(DecCfg<HD, ONE>::NTH) decode_v70_kernel(Decode
                 const int key = t * KT + cell_p + PSTEP * u;
                 fv[2 * u] = fv[2 * u + 1] = make_uint4(0, 0, 0, 0);
                 if (key >= kmin && key <= kmax) {
-                    const __half* src = a.k + kv_elem(a.cs, key % cap, a.n_kv, kvh, HD, 2) + 8 * pp;   // (v0.13) the pool's cells
+                    // (v0.13) with the KV pool its cells' stride; without it the v0.12 read
+                    const __half* src = POOL ? a.k + kv_elem(p.cs, key % cap, a.n_kv, kvh, HD, 2) + 8 * pp
+                                             : a.k + ((size_t) (key % cap) * a.n_kv + kvh) * HD + 8 * pp;
                     fv[2 * u] = *reinterpret_cast<const uint4*>(src);
                     fv[2 * u + 1] = *reinterpret_cast<const uint4*>(src + H);
                 }
@@ -353,9 +359,14 @@ __global__ void __launch_bounds__(DecCfg<HD, ONE>::NTH) decode_v70_kernel(Decode
                 const int key = t * KT + cell_t + CSTEP * u;
                 fk[u] = fv[u] = make_uint4(0, 0, 0, 0);
                 if (key >= kmin && key <= kmax) {
-                    // (v0.13) K and V each through kv_elem: with the KV pool their cells sit cs / vcs bytes apart
-                    fk[u] = *reinterpret_cast<const uint4*>(a.k + kv_elem(a.cs, key % cap, a.n_kv, kvh, HD, 2) + d8);
-                    fv[u] = *reinterpret_cast<const uint4*>(a.v + kv_elem(a.vcs, key % cap, a.n_kv, kvh, HD, 2) + d8);
+                    if constexpr (POOL) {   // (v0.13) K and V each through kv_elem: with the KV pool their cells sit cs / vcs bytes apart
+                        fk[u] = *reinterpret_cast<const uint4*>(a.k + kv_elem(p.cs, key % cap, a.n_kv, kvh, HD, 2) + d8);
+                        fv[u] = *reinterpret_cast<const uint4*>(a.v + kv_elem(p.vcs, key % cap, a.n_kv, kvh, HD, 2) + d8);
+                    } else {   // the v0.12 reads
+                        const size_t at = ((size_t) (key % cap) * a.n_kv + kvh) * HD + d8;
+                        fk[u] = *reinterpret_cast<const uint4*>(a.k + at);
+                        fv[u] = *reinterpret_cast<const uint4*>(a.v + at);
+                    }
                 }
             }
         }
@@ -576,12 +587,13 @@ __global__ void __launch_bounds__(HD / 2) merge_v70_kernel(DecodeV70 a, int kt, 
 }
 
 template <int HD, bool ONE>
-void launch_decode(const DecodeV70& a, int rows, int splits, cudaStream_t st) {
+void launch_decode(const DecodeV70& a, int rows, int splits, cudaStream_t st, KvStrides p) {
     using C = DecCfg<HD, ONE>;
     const int M = rows * (a.n_head / a.n_kv);
-    cudaFuncSetAttribute(decode_v70_kernel<HD, ONE>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(typename C::Smem));
-    decode_v70_kernel<HD, ONE><<<dim3((unsigned) splits, (unsigned) a.n_kv, (unsigned) ((M + 15) / 16)), C::NTH, sizeof(typename C::Smem), st>>>(
-        a, rows, splits);
+    const auto kernel = p.cs || p.vcs ? decode_v70_kernel<HD, ONE, true> : decode_v70_kernel<HD, ONE, false>;   // (v0.13)
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(typename C::Smem));
+    kernel<<<dim3((unsigned) splits, (unsigned) a.n_kv, (unsigned) ((M + 15) / 16)), C::NTH, sizeof(typename C::Smem), st>>>(
+        a, rows, splits, p);
 }
 
 }  // namespace
@@ -605,9 +617,10 @@ bool attn_decode_v70(const Attn& d, int rows, cudaStream_t st) {
         b.pos = a.pos + row0;
         b.part = a.part + (size_t) row0 * sh.n_head * splits * (sh.hd + 2);
         b.k = static_cast<const __half*>(d.kv.c[s].k), b.v = static_cast<const __half*>(d.kv.c[s].v), b.cap = d.kv.c[s].cap;
-        b.cs = d.kv.c[s].cs, b.vcs = d.kv.c[s].vcs;   // (v0.13)
-        if (sh.hd == 256) launch_decode<256, false>(b, n, splits, st);
-        else launch_decode<512, true>(b, n, splits, st);
+        KvStrides p;   // (v0.13) the KV pool's strides
+        p.cs = d.kv.c[s].cs, p.vcs = d.kv.c[s].vcs;
+        if (sh.hd == 256) launch_decode<256, false>(b, n, splits, st, p);
+        else launch_decode<512, true>(b, n, splits, st, p);
     }
     const unsigned blocks = (unsigned) (rows * sh.n_head);
     if (sh.hd == 256) merge_v70_kernel<256><<<blocks, 128, 0, st>>>(a, 32, rows, splits);
@@ -616,9 +629,9 @@ bool attn_decode_v70(const Attn& d, int rows, cudaStream_t st) {
     return true;
 }
 
-void attn_prompt_v70(const PromptV70& a, int hd, int rows, cudaStream_t st) {
-    if (hd == 256) launch_prompt<256>(a, rows, st);
-    else launch_prompt<512>(a, rows, st);
+void attn_prompt_v70(const PromptV70& a, int hd, int rows, cudaStream_t st, KvStrides pool) {
+    if (hd == 256) launch_prompt<256>(a, rows, st, pool);
+    else launch_prompt<512>(a, rows, st, pool);
     check("attn_prompt (V100)");
 }
 

@@ -434,9 +434,10 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         PromptV70 v;
         v.q = p.q, v.k = static_cast<const __half*>(p.kv.k), v.v = static_cast<const __half*>(p.kv.v), v.out = p.out;
         v.pos0 = p.pos0, v.span_end = p.span ? p.pos0 + rows : 0, v.cap = p.kv.cap;
-        v.cs = p.kv.cs, v.vcs = p.kv.vcs;   // (v0.13) the KV pool's cell strides
+        KvStrides pool;   // (v0.13) the KV pool's cell strides
+        pool.cs = p.kv.cs, pool.vcs = p.kv.vcs;
         v.n_head = p.sh.n_head, v.n_kv = p.sh.n_kv, v.window = p.sh.window;
-        attn_prompt_v70(v, p.sh.hd, rows, (cudaStream_t) stream);
+        attn_prompt_v70(v, p.sh.hd, rows, (cudaStream_t) stream, pool);
         return;
     }
     MmaArgs a;

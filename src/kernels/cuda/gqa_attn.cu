@@ -602,7 +602,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
 // fragments that need no rescaling (WMMA does not expose their layout).  Same grid, chunks, splits and partials: the merge is
 // decode_merge_kernel's.  Another rounding than decode_mma_kernel (the tensor cores' sums, S in two halves of the head, one
 // max instead of a running one); every row still its own, so a row's bits do not depend on the window's width.
-template <int HD>
+template <int HD, bool POOL>
 __global__ void __launch_bounds__(128) decode_wmma_kernel(const float* q_all, int n_head, int n_kv, const DecSegs segs,
                                                           int n_chunks, float scale, float* part_all) {
     using namespace nvcuda;
@@ -650,18 +650,35 @@ __global__ void __launch_bounds__(128) decode_wmma_kernel(const float* q_all, in
                 int64_t ce = cell0 + cell;
                 if (ce >= r.cap) ce -= r.cap;
                 const bool far_kv = kv_far(fr, ce);
-                // (Lapilli, v0.13) every cell through kv_head: with the KV pool (q8.cs) a position's cells sit side by side
-                if (i8) {
-                    const KvInt8& c8 = far_kv ? fr.q8 : q8;
-                    const int2 kb = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.k, c8.cs, ce, n_kv, kvh, HD) + d8);
-                    f.k[u] = make_uint4((unsigned) kb.x, (unsigned) kb.y, kv_head((const uint16_t*) c8.ks, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64], 0);
-                    if (with_v) {
-                        const int2 vb = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.v, c8.cs, ce, n_kv, kvh, HD) + d8);
-                        f.v[u] = make_uint4((unsigned) vb.x, (unsigned) vb.y, kv_head((const uint16_t*) c8.vs, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64], 0);
+                // (Lapilli, v0.13) with the KV pool (POOL) every cell through kv_head, a position's cells side by side; without it
+                // the v0.12 reads, word for word
+                if constexpr (POOL) {
+                    if (i8) {
+                        const KvInt8& c8 = far_kv ? fr.q8 : q8;
+                        const int2 kb = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.k, c8.cs, ce, n_kv, kvh, HD) + d8);
+                        f.k[u] = make_uint4((unsigned) kb.x, (unsigned) kb.y, kv_head((const uint16_t*) c8.ks, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64], 0);
+                        if (with_v) {
+                            const int2 vb = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.v, c8.cs, ce, n_kv, kvh, HD) + d8);
+                            f.v[u] = make_uint4((unsigned) vb.x, (unsigned) vb.y, kv_head((const uint16_t*) c8.vs, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64], 0);
+                        }
+                    } else {
+                        f.k[u] = *reinterpret_cast<const uint4*>(kv_head(far_kv ? (const __half*) fr.k : kc, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
+                        if (with_v) f.v[u] = *reinterpret_cast<const uint4*>(kv_head(far_kv ? (const __half*) fr.v : vc, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
                     }
                 } else {
-                    f.k[u] = *reinterpret_cast<const uint4*>(kv_head(far_kv ? (const __half*) fr.k : kc, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
-                    if (with_v) f.v[u] = *reinterpret_cast<const uint4*>(kv_head(far_kv ? (const __half*) fr.v : vc, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
+                    const int64_t row = ce * n_kv + kvh;
+                    if (i8) {
+                        const KvInt8& c8 = far_kv ? fr.q8 : q8;
+                        const int2 kb = *reinterpret_cast<const int2*>(c8.k + row * HD + d8);
+                        f.k[u] = make_uint4((unsigned) kb.x, (unsigned) kb.y, c8.ks[row * (HD / 64) + d8 / 64], 0);
+                        if (with_v) {
+                            const int2 vb = *reinterpret_cast<const int2*>(c8.v + row * HD + d8);
+                            f.v[u] = make_uint4((unsigned) vb.x, (unsigned) vb.y, c8.vs[row * (HD / 64) + d8 / 64], 0);
+                        }
+                    } else {
+                        f.k[u] = *reinterpret_cast<const uint4*>((far_kv ? (const __half*) fr.k : kc) + row * HD + d8);
+                        if (with_v) f.v[u] = *reinterpret_cast<const uint4*>((far_kv ? (const __half*) fr.v : vc) + row * HD + d8);
+                    }
                 }
             }
         }
@@ -797,7 +814,7 @@ __global__ void __launch_bounds__(128) decode_wmma_kernel(const float* q_all, in
 // a chunk's K and V share one tile of shared memory (V staged after the scores: 3 blocks a SM instead of 2), the next
 // chunk's K in flight from the moment this one's is staged; and NTB tiles of 16 rows a block (4 warps each), which share
 // every chunk: a window of T rows has T G rows a KV head (16 rows, G = 6: 6 tiles), each chunk was read once a tile.
-template <int HD, int NTB>
+template <int HD, int NTB, bool POOL>
 __global__ void __launch_bounds__(128 * NTB) decode_wmma2_kernel(const float* q_all, int n_head, int n_kv, const DecSegs segs,
                                                                 int n_chunks, float scale, float* part_all) {
     using namespace nvcuda;
@@ -839,20 +856,39 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma2_kernel(const float* q_
                 int64_t ce = cell0 + cell;
                 if (ce >= r.cap) ce -= r.cap;
                 const bool far_kv = kv_far(fr, ce);
-                // (Lapilli, v0.13) every cell through kv_head: with the KV pool (q8.cs) a position's cells sit side by side
-                if (i8) {
-                    const KvInt8& c8 = far_kv ? fr.q8 : q8;
-                    const int8_t* src = v_too ? c8.v : c8.k;
-                    const uint16_t* sc = v_too ? c8.vs : c8.ks;
-                    const int2 b = *reinterpret_cast<const int2*>(kv_head(src, c8.cs, ce, n_kv, kvh, HD) + d8);
-                    const uint4 w = make_uint4((unsigned) b.x, (unsigned) b.y, kv_head(sc, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64], 0);
-                    if (v_too) fv[u] = w;
-                    else fk[u] = w;
+                // (Lapilli, v0.13) with the KV pool (POOL) every cell through kv_head, a position's cells side by side; without it
+                // the v0.12 reads, word for word
+                if constexpr (POOL) {
+                    if (i8) {
+                        const KvInt8& c8 = far_kv ? fr.q8 : q8;
+                        const int8_t* src = v_too ? c8.v : c8.k;
+                        const uint16_t* sc = v_too ? c8.vs : c8.ks;
+                        const int2 b = *reinterpret_cast<const int2*>(kv_head(src, c8.cs, ce, n_kv, kvh, HD) + d8);
+                        const uint4 w = make_uint4((unsigned) b.x, (unsigned) b.y, kv_head(sc, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64], 0);
+                        if (v_too) fv[u] = w;
+                        else fk[u] = w;
+                    } else {
+                        const __half* src = v_too ? (far_kv ? (const __half*) fr.v : vc) : (far_kv ? (const __half*) fr.k : kc);
+                        const uint4 w = *reinterpret_cast<const uint4*>(kv_head(src, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
+                        if (v_too) fv[u] = w;
+                        else fk[u] = w;
+                    }
                 } else {
-                    const __half* src = v_too ? (far_kv ? (const __half*) fr.v : vc) : (far_kv ? (const __half*) fr.k : kc);
-                    const uint4 w = *reinterpret_cast<const uint4*>(kv_head(src, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
-                    if (v_too) fv[u] = w;
-                    else fk[u] = w;
+                    const int64_t row = ce * n_kv + kvh;
+                    if (i8) {
+                        const KvInt8& c8 = far_kv ? fr.q8 : q8;
+                        const int8_t* src = v_too ? c8.v : c8.k;
+                        const uint16_t* sc = v_too ? c8.vs : c8.ks;
+                        const int2 b = *reinterpret_cast<const int2*>(src + row * HD + d8);
+                        const uint4 w = make_uint4((unsigned) b.x, (unsigned) b.y, sc[row * (HD / 64) + d8 / 64], 0);
+                        if (v_too) fv[u] = w;
+                        else fk[u] = w;
+                    } else {
+                        const __half* src = v_too ? (far_kv ? (const __half*) fr.v : vc) : (far_kv ? (const __half*) fr.k : kc);
+                        const uint4 w = *reinterpret_cast<const uint4*>(src + row * HD + d8);
+                        if (v_too) fv[u] = w;
+                        else fk[u] = w;
+                    }
                 }
             }
         }
@@ -1013,7 +1049,7 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma2_kernel(const float* q_
 // with their own online softmax, no block barrier, O for the whole head in 16 fragments; another rounding, the same at every
 // width, 0.000392 against double): 255 registers, no room to fetch ahead (27 % of the stalls on memory): int8 64K cells
 // 1 row 351 -> 332 us, 16 rows 1678 -> 1724, the fp16 cache slower.
-template <int HD, int NTB>
+template <int HD, int NTB, bool POOL>
 __global__ void __launch_bounds__(128 * NTB) decode_wmma3_kernel(const float* q_all, int n_head, int n_kv, const DecSegs segs,
                                                                 int n_chunks, float scale, float* part_all) {
     using namespace nvcuda;
@@ -1062,38 +1098,40 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma3_kernel(const float* q_
             const bool far_kv = cell0 >= fr.at;
             const int64_t row_t = ((far_kv ? cell0 - fr.at : cell0) + cell_t) * n_kv + kvh;
             const int64_t rstep = (int64_t) CSTEP * n_kv;
-            // (Lapilli, v0.13) with the KV pool (cs bytes from a cell to the next, a position's cells side by side) the same
-            // pieces, one cs stride CSTEP cells apart; without it (cs 0, the only case on a V100 under Windows) as before
-            const int64_t cs = far_kv ? (i8 ? fr.q8.cs : 0) : q8.cs;
-            if (cs) {
-                const int64_t cell = (far_kv ? cell0 - fr.at : cell0) + cell_t;
-                const int64_t bstep = (int64_t) CSTEP * cs;
-                if (i8) {
-                    const KvInt8& c8 = far_kv ? fr.q8 : q8;
-                    const char* src = (const char*) (kv_head((const int8_t*) (v_too ? c8.v : c8.k), cs, cell, n_kv, kvh, HD) + d8);
-                    const char* sc = (const char*) (kv_head((const uint16_t*) (v_too ? c8.vs : c8.ks), cs, cell, n_kv, kvh, HD / 64) + d8 / 64);
+            // (Lapilli, v0.13) with the KV pool (POOL, cs bytes from a cell to the next, a position's cells side by side) the
+            // same pieces, one cs stride CSTEP cells apart; without it (the only case on a V100 under Windows) the v0.12 reads
+            if constexpr (POOL) {
+                const int64_t cs = far_kv ? (i8 ? fr.q8.cs : 0) : q8.cs;
+                if (cs) {
+                    const int64_t cell = (far_kv ? cell0 - fr.at : cell0) + cell_t;
+                    const int64_t bstep = (int64_t) CSTEP * cs;
+                    if (i8) {
+                        const KvInt8& c8 = far_kv ? fr.q8 : q8;
+                        const char* src = (const char*) (kv_head((const int8_t*) (v_too ? c8.v : c8.k), cs, cell, n_kv, kvh, HD) + d8);
+                        const char* sc = (const char*) (kv_head((const uint16_t*) (v_too ? c8.vs : c8.ks), cs, cell, n_kv, kvh, HD / 64) + d8 / 64);
 #pragma unroll
-                    for (int u = 0; u < LPT; ++u) {
-                        uint4 w = make_uint4(0, 0, 0, 0);
-                        if (cell_t + CSTEP * u < lim) {
-                            const int2 b2 = *reinterpret_cast<const int2*>(src + u * bstep);
-                            w = make_uint4((unsigned) b2.x, (unsigned) b2.y, *reinterpret_cast<const uint16_t*>(sc + u * bstep), 0);
+                        for (int u = 0; u < LPT; ++u) {
+                            uint4 w = make_uint4(0, 0, 0, 0);
+                            if (cell_t + CSTEP * u < lim) {
+                                const int2 b2 = *reinterpret_cast<const int2*>(src + u * bstep);
+                                w = make_uint4((unsigned) b2.x, (unsigned) b2.y, *reinterpret_cast<const uint16_t*>(sc + u * bstep), 0);
+                            }
+                            if (v_too) fv[u] = w;
+                            else fk[u] = w;
                         }
-                        if (v_too) fv[u] = w;
-                        else fk[u] = w;
-                    }
-                } else {
-                    const char* src = (const char*) (kv_head(v_too ? (far_kv ? (const __half*) fr.v : vc) : (far_kv ? (const __half*) fr.k : kc),
-                                                             cs, cell, n_kv, kvh, HD) + d8);
+                    } else {
+                        const char* src = (const char*) (kv_head(v_too ? (far_kv ? (const __half*) fr.v : vc) : (far_kv ? (const __half*) fr.k : kc),
+                                                                 cs, cell, n_kv, kvh, HD) + d8);
 #pragma unroll
-                    for (int u = 0; u < LPT; ++u) {
-                        uint4 w = make_uint4(0, 0, 0, 0);
-                        if (cell_t + CSTEP * u < lim) w = *reinterpret_cast<const uint4*>(src + u * bstep);
-                        if (v_too) fv[u] = w;
-                        else fk[u] = w;
+                        for (int u = 0; u < LPT; ++u) {
+                            uint4 w = make_uint4(0, 0, 0, 0);
+                            if (cell_t + CSTEP * u < lim) w = *reinterpret_cast<const uint4*>(src + u * bstep);
+                            if (v_too) fv[u] = w;
+                            else fk[u] = w;
+                        }
                     }
+                    return;
                 }
-                return;
             }
             if (i8) {
                 const KvInt8& c8 = far_kv ? fr.q8 : q8;
@@ -1130,20 +1168,39 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma3_kernel(const float* q_
                 int64_t ce = cell0 + cell;
                 if (ce >= r.cap) ce -= r.cap;
                 const bool far_kv = kv_far(fr, ce);
-                // (Lapilli, v0.13) every cell through kv_head: with the KV pool (q8.cs) a position's cells sit side by side
-                if (i8) {
-                    const KvInt8& c8 = far_kv ? fr.q8 : q8;
-                    const int8_t* src = v_too ? c8.v : c8.k;
-                    const uint16_t* sc = v_too ? c8.vs : c8.ks;
-                    const int2 b = *reinterpret_cast<const int2*>(kv_head(src, c8.cs, ce, n_kv, kvh, HD) + d8);
-                    const uint4 w = make_uint4((unsigned) b.x, (unsigned) b.y, kv_head(sc, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64], 0);
-                    if (v_too) fv[u] = w;
-                    else fk[u] = w;
+                // (Lapilli, v0.13) with the KV pool (POOL) every cell through kv_head, a position's cells side by side; without it
+                // the v0.12 reads, word for word
+                if constexpr (POOL) {
+                    if (i8) {
+                        const KvInt8& c8 = far_kv ? fr.q8 : q8;
+                        const int8_t* src = v_too ? c8.v : c8.k;
+                        const uint16_t* sc = v_too ? c8.vs : c8.ks;
+                        const int2 b = *reinterpret_cast<const int2*>(kv_head(src, c8.cs, ce, n_kv, kvh, HD) + d8);
+                        const uint4 w = make_uint4((unsigned) b.x, (unsigned) b.y, kv_head(sc, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64], 0);
+                        if (v_too) fv[u] = w;
+                        else fk[u] = w;
+                    } else {
+                        const __half* src = v_too ? (far_kv ? (const __half*) fr.v : vc) : (far_kv ? (const __half*) fr.k : kc);
+                        const uint4 w = *reinterpret_cast<const uint4*>(kv_head(src, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
+                        if (v_too) fv[u] = w;
+                        else fk[u] = w;
+                    }
                 } else {
-                    const __half* src = v_too ? (far_kv ? (const __half*) fr.v : vc) : (far_kv ? (const __half*) fr.k : kc);
-                    const uint4 w = *reinterpret_cast<const uint4*>(kv_head(src, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
-                    if (v_too) fv[u] = w;
-                    else fk[u] = w;
+                    const int64_t row = ce * n_kv + kvh;
+                    if (i8) {
+                        const KvInt8& c8 = far_kv ? fr.q8 : q8;
+                        const int8_t* src = v_too ? c8.v : c8.k;
+                        const uint16_t* sc = v_too ? c8.vs : c8.ks;
+                        const int2 b = *reinterpret_cast<const int2*>(src + row * HD + d8);
+                        const uint4 w = make_uint4((unsigned) b.x, (unsigned) b.y, sc[row * (HD / 64) + d8 / 64], 0);
+                        if (v_too) fv[u] = w;
+                        else fk[u] = w;
+                    } else {
+                        const __half* src = v_too ? (far_kv ? (const __half*) fr.v : vc) : (far_kv ? (const __half*) fr.k : kc);
+                        const uint4 w = *reinterpret_cast<const uint4*>(src + row * HD + d8);
+                        if (v_too) fv[u] = w;
+                        else fk[u] = w;
+                    }
                 }
             }
         }
@@ -1328,7 +1385,7 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma3_kernel(const float* q_
 // only (122 against 141 us) and slower above (5 rows 378 against 251, 16 rows 862 against 581: each row group's warps
 // read K and V again, and S is one chain of HD / 4 dependent mma).  One arithmetic at every width
 // forbids it at one row and the WMMA kernel above: kept OFF (BASALT_ATTN_V=4), a base for a kernel that shares K and V.
-template <int HD, int RG>
+template <int HD, int RG, bool POOL>
 __global__ void __launch_bounds__(128 * RG) decode_884_kernel(const float* q_all, int n_head, int n_kv, const DecSegs segs,
                                                              int n_chunks, float scale, float* part_all) {
     constexpr int QLD = HD + 8, PLD = CHUNK + 8, NDT = HD / 32, NE = NDT * 8 + 4;
@@ -1374,7 +1431,7 @@ __global__ void __launch_bounds__(128 * RG) decode_884_kernel(const float* q_all
     // NV consecutive values of a cell from dim d (one 64-dim scale group), as NV / 2 half2: the WMMA kernels' fp16 (int8:
     // code x scale rounded once); zero past the block's last cell
     struct Cell {
-        int64_t ce;   // (Lapilli, v0.13) the cell, read through kv_head (with the KV pool a position's cells sit side by side)
+        int64_t row;   // (Lapilli, v0.13) with the KV pool (POOL) the cell, read through kv_head (a position's cells side by side)
         bool far_kv, ok;
     };
     const auto cell_of = [&](int64_t pos) {
@@ -1382,7 +1439,7 @@ __global__ void __launch_bounds__(128 * RG) decode_884_kernel(const float* q_all
         c.ok = pos < hi_max;
         int64_t ce = pos % r.cap;
         c.far_kv = kv_far(fr, ce);
-        c.ce = ce;
+        c.row = POOL ? ce : ce * n_kv + kvh;   // (v0.13) without the pool the v0.12 row
         return c;
     };
     const auto values = [&](const Cell& c, bool v_side, int d, auto& out) {   // out: NV / 2 unsigned
@@ -1394,8 +1451,11 @@ __global__ void __launch_bounds__(128 * RG) decode_884_kernel(const float* q_all
         }
         if (i8) {
             const KvInt8& c8 = c.far_kv ? fr.q8 : q8;
-            const int8_t* src = kv_head((const int8_t*) (v_side ? c8.v : c8.k), c8.cs, c.ce, n_kv, kvh, HD) + d;
-            const __half sch = __ushort_as_half(kv_head((const uint16_t*) (v_side ? c8.vs : c8.ks), c8.cs, c.ce, n_kv, kvh, HD / 64)[d / 64]);
+            // (Lapilli, v0.13) with the KV pool every cell through kv_head; without it the v0.12 reads, word for word
+            const int8_t* src = POOL ? kv_head((const int8_t*) (v_side ? c8.v : c8.k), c8.cs, c.row, n_kv, kvh, HD) + d
+                                     : (v_side ? c8.v : c8.k) + c.row * HD + d;
+            const __half sch = __ushort_as_half(POOL ? kv_head((const uint16_t*) (v_side ? c8.vs : c8.ks), c8.cs, c.row, n_kv, kvh, HD / 64)[d / 64]
+                                                     : (v_side ? c8.vs : c8.ks)[c.row * (HD / 64) + d / 64]);
             const __half2 sc2 = __halves2half2(sch, sch);
 #pragma unroll
             for (int u = 0; u < NV / 16; ++u) {
@@ -1410,8 +1470,10 @@ __global__ void __launch_bounds__(128 * RG) decode_884_kernel(const float* q_all
                 }
             }
         } else {
-            const __half* src = kv_head(v_side ? (c.far_kv ? (const __half*) fr.v : vc) : (c.far_kv ? (const __half*) fr.k : kc),
-                                        c.far_kv ? 0 : q8.cs, c.ce, n_kv, kvh, HD) + d;
+            const __half* src = POOL ? kv_head(v_side ? (c.far_kv ? (const __half*) fr.v : vc) : (c.far_kv ? (const __half*) fr.k : kc),
+                                               c.far_kv ? 0 : q8.cs, c.row, n_kv, kvh, HD) + d
+                                     : (v_side ? (c.far_kv ? (const __half*) fr.v : vc) : (c.far_kv ? (const __half*) fr.k : kc)) +
+                                           c.row * HD + d;
 #pragma unroll
             for (int u = 0; u < NV / 8; ++u) {
                 const uint4 w = *reinterpret_cast<const uint4*>(src + 8 * u);
@@ -1648,6 +1710,14 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
         // is missing, waits on its extra barriers): every segment with an even number of tiles.  The same bits either way.
         bool pairs = true;
         for (int k = 0; k < segs.n; ++k) pairs = pairs && (segs.tile0[k + 1] - segs.tile0[k]) % 2 == 0;
+        // (Lapilli, v0.13) the kernels built for the KV pool's strides only when a segment's cache has one: without (cs 0, the
+        // only case under Windows) the v0.12 reads exactly, not a stride tested at every cell
+        bool pool = false;
+        for (int k = 0; k < segs.n; ++k) pool = pool || segs.q8[k].cs != 0 || segs.far_kv[k].q8.cs != 0;
+        const auto go = [&](auto plain, auto pooled, dim3 grid, dim3 block) {
+            if (pool) launch_pdl(pooled, grid, block, 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+            else launch_pdl(plain, grid, block, 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+        };
         if (decode_variant() == 4) {   // Volta's own instruction: row groups of 8, 1 to 4 a block
             int most = 1;
             for (int k = 0; k < segs.n; ++k) most = std::max(most, ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 7) / 8);
@@ -1656,26 +1726,24 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
             for (int k = 0; k < segs.n; ++k)
                 segs.grp0[k + 1] = segs.grp0[k] + (((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 7) / 8 + rg - 1) / rg;
             const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) segs.grp0[segs.n]);
-            if (rg == 4) launch_pdl(decode_884_kernel<HD, 4>, grid, dim3(512), 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
-            else if (rg == 2) launch_pdl(decode_884_kernel<HD, 2>, grid, dim3(256), 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
-            else launch_pdl(decode_884_kernel<HD, 1>, grid, dim3(128), 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+            if (rg == 4) go(decode_884_kernel<HD, 4, false>, decode_884_kernel<HD, 4, true>, grid, dim3(512));
+            else if (rg == 2) go(decode_884_kernel<HD, 2, false>, decode_884_kernel<HD, 2, true>, grid, dim3(256));
+            else go(decode_884_kernel<HD, 1, false>, decode_884_kernel<HD, 1, true>, grid, dim3(128));
         } else if (decode_variant() == 3) {   // one pass: two tiles a block where every segment pairs its tiles
             const int ntb = pairs ? 2 : 1;
             segs.grp0[0] = 0;
             for (int k = 0; k < segs.n; ++k) segs.grp0[k + 1] = segs.grp0[k] + (segs.tile0[k + 1] - segs.tile0[k] + ntb - 1) / ntb;
             const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) segs.grp0[segs.n]);
-            if (ntb == 2)
-                launch_pdl(decode_wmma3_kernel<HD, 2>, grid, dim3(256), 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
-            else
-                launch_pdl(decode_wmma3_kernel<HD, 1>, grid, dim3(128), 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+            if (ntb == 2) go(decode_wmma3_kernel<HD, 2, false>, decode_wmma3_kernel<HD, 2, true>, grid, dim3(256));
+            else go(decode_wmma3_kernel<HD, 1, false>, decode_wmma3_kernel<HD, 1, true>, grid, dim3(128));
         } else if (decode_variant() == 2 && pairs) {
             segs.grp0[0] = 0;
             for (int k = 0; k < segs.n; ++k) segs.grp0[k + 1] = segs.grp0[k] + (segs.tile0[k + 1] - segs.tile0[k]) / 2;
-            launch_pdl(decode_wmma2_kernel<HD, 2>, dim3((unsigned) gx, (unsigned) n_kv, (unsigned) segs.grp0[segs.n]), dim3(256), 0, s,
-                       q, n_head, n_kv, segs, n_chunks, scale, scratch);
+            go(decode_wmma2_kernel<HD, 2, false>, decode_wmma2_kernel<HD, 2, true>, dim3((unsigned) gx, (unsigned) n_kv, (unsigned) segs.grp0[segs.n]),
+               dim3(256));
         } else {
-            launch_pdl(decode_wmma_kernel<HD>, dim3((unsigned) gx, (unsigned) n_kv, (unsigned) segs.tile0[segs.n]), dim3(128), 0, s,
-                       q, n_head, n_kv, segs, n_chunks, scale, scratch);
+            go(decode_wmma_kernel<HD, false>, decode_wmma_kernel<HD, true>, dim3((unsigned) gx, (unsigned) n_kv, (unsigned) segs.tile0[segs.n]),
+               dim3(128));
         }
     } else {   // upstream's kernels (on a V100 too an NVFP4 or K8V5 cache and a tree's masks, through volta_compat.cuh's emulated mma)
         const int ntl = HD == 128 && tiles_max > 1 && (wide || n_chunks >= 4 * gx) ? 2 : 1;
@@ -1920,6 +1988,7 @@ struct PromptSmemW {
     __half p[WNW][16][WBN + 8];
 };
 
+template <bool POOL>
 __global__ void __launch_bounds__(WNW * 32, 1) prompt_wmma_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
                                                                  const __half* __restrict__ vc, KvInt8 q8, int n_head, int n_kv,
                                                                  int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv) {
@@ -1963,28 +2032,55 @@ __global__ void __launch_bounds__(WNW * 32, 1) prompt_wmma_kernel(const float* _
             if (ok) {
                 int64_t cell = c0 + r;
                 const bool fa = kv_far(far_kv, cell);
-                // (Lapilli, v0.13) every cell through kv_head: with the KV pool (q8.cs) a position's cells sit side by side
-                if (i8) {
-                    const KvInt8& c8 = fa ? far_kv.q8 : q8;
-                    const int2 kb = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.k, c8.cs, cell, n_kv, kvh, HD) + c);
-                    const int2 vb = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.v, c8.cs, cell, n_kv, kvh, HD) + c);
-                    const __half ksh = __ushort_as_half(kv_head((const uint16_t*) c8.ks, c8.cs, cell, n_kv, kvh, HD / 64)[c / 64]);
-                    const __half vsh = __ushort_as_half(kv_head((const uint16_t*) c8.vs, c8.cs, cell, n_kv, kvh, HD / 64)[c / 64]);
-                    const __half2 ks2 = __halves2half2(ksh, ksh), vs2 = __halves2half2(vsh, vsh);
-                    __half2 h[4];
-                    i8x4_to_half((unsigned) kb.x, h[0], h[1]);
-                    i8x4_to_half((unsigned) kb.y, h[2], h[3]);
+                // (Lapilli, v0.13) with the KV pool (POOL) every cell through kv_head, a position's cells side by side; without it
+                // the v0.12 reads, word for word
+                if constexpr (POOL) {
+                    if (i8) {
+                        const KvInt8& c8 = fa ? far_kv.q8 : q8;
+                        const int2 kb = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.k, c8.cs, cell, n_kv, kvh, HD) + c);
+                        const int2 vb = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.v, c8.cs, cell, n_kv, kvh, HD) + c);
+                        const __half ksh = __ushort_as_half(kv_head((const uint16_t*) c8.ks, c8.cs, cell, n_kv, kvh, HD / 64)[c / 64]);
+                        const __half vsh = __ushort_as_half(kv_head((const uint16_t*) c8.vs, c8.cs, cell, n_kv, kvh, HD / 64)[c / 64]);
+                        const __half2 ks2 = __halves2half2(ksh, ksh), vs2 = __halves2half2(vsh, vsh);
+                        __half2 h[4];
+                        i8x4_to_half((unsigned) kb.x, h[0], h[1]);
+                        i8x4_to_half((unsigned) kb.y, h[2], h[3]);
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) h[e] = __hmul2(h[e], ks2);
-                    kw = *reinterpret_cast<uint4*>(h);
-                    i8x4_to_half((unsigned) vb.x, h[0], h[1]);
-                    i8x4_to_half((unsigned) vb.y, h[2], h[3]);
+                        for (int e = 0; e < 4; ++e) h[e] = __hmul2(h[e], ks2);
+                        kw = *reinterpret_cast<uint4*>(h);
+                        i8x4_to_half((unsigned) vb.x, h[0], h[1]);
+                        i8x4_to_half((unsigned) vb.y, h[2], h[3]);
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) h[e] = __hmul2(h[e], vs2);
-                    vw = *reinterpret_cast<uint4*>(h);
+                        for (int e = 0; e < 4; ++e) h[e] = __hmul2(h[e], vs2);
+                        vw = *reinterpret_cast<uint4*>(h);
+                    } else {
+                        kw = *reinterpret_cast<const uint4*>(kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : q8.cs, cell, n_kv, kvh, HD) + c);
+                        vw = *reinterpret_cast<const uint4*>(kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : q8.cs, cell, n_kv, kvh, HD) + c);
+                    }
                 } else {
-                    kw = *reinterpret_cast<const uint4*>(kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : q8.cs, cell, n_kv, kvh, HD) + c);
-                    vw = *reinterpret_cast<const uint4*>(kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : q8.cs, cell, n_kv, kvh, HD) + c);
+                    const int64_t row = cell * n_kv + kvh;
+                    if (i8) {
+                        const KvInt8& c8 = fa ? far_kv.q8 : q8;
+                        const int2 kb = *reinterpret_cast<const int2*>(c8.k + row * HD + c);
+                        const int2 vb = *reinterpret_cast<const int2*>(c8.v + row * HD + c);
+                        const __half ksh = __ushort_as_half(c8.ks[row * (HD / 64) + c / 64]);
+                        const __half vsh = __ushort_as_half(c8.vs[row * (HD / 64) + c / 64]);
+                        const __half2 ks2 = __halves2half2(ksh, ksh), vs2 = __halves2half2(vsh, vsh);
+                        __half2 h[4];
+                        i8x4_to_half((unsigned) kb.x, h[0], h[1]);
+                        i8x4_to_half((unsigned) kb.y, h[2], h[3]);
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) h[e] = __hmul2(h[e], ks2);
+                        kw = *reinterpret_cast<uint4*>(h);
+                        i8x4_to_half((unsigned) vb.x, h[0], h[1]);
+                        i8x4_to_half((unsigned) vb.y, h[2], h[3]);
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) h[e] = __hmul2(h[e], vs2);
+                        vw = *reinterpret_cast<uint4*>(h);
+                    } else {
+                        kw = *reinterpret_cast<const uint4*>((fa ? (const __half*) far_kv.k : kc) + row * HD + c);
+                        vw = *reinterpret_cast<const uint4*>((fa ? (const __half*) far_kv.v : vc) + row * HD + c);
+                    }
                 }
             }
             *reinterpret_cast<uint4*>(&sm.k[r][c]) = kw;
@@ -2096,7 +2192,7 @@ struct PromptSmemW8 {
 };
 static_assert(sizeof(PromptSmemW8) <= 98304, "a V100's dynamic shared memory");
 
-template <bool I8, bool SPLIT>
+template <bool I8, bool SPLIT, bool POOL>
 __global__ void __launch_bounds__(W8NTH, 1) prompt_wmma8_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
                                                                const __half* __restrict__ vc, KvInt8 q8, int n_head, int n_kv,
                                                                int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv,
@@ -2144,14 +2240,27 @@ __global__ void __launch_bounds__(W8NTH, 1) prompt_wmma8_kernel(const float* __r
             uint4 w = make_uint4(0, 0, 0, 0);
             if (cell < cells) {
                 const bool fa = kv_far(far_kv, cell);
-                // (Lapilli, v0.13) every cell through kv_head: with the KV pool (q8.cs) a position's cells sit side by side
-                if (I8) {
-                    const KvInt8& c8 = fa ? far_kv.q8 : q8;
-                    const int2 b = *reinterpret_cast<const int2*>(kv_head((const int8_t*) (v_too ? c8.v : c8.k), c8.cs, cell, n_kv, kvh, HD) + lane * 8);
-                    w = make_uint4((unsigned) b.x, (unsigned) b.y, kv_head((const uint16_t*) (v_too ? c8.vs : c8.ks), c8.cs, cell, n_kv, kvh, HD / 64)[lane >> 3], 0);
+                // (Lapilli, v0.13) with the KV pool (POOL) every cell through kv_head, a position's cells side by side; without it
+                // the v0.12 reads, word for word
+                if constexpr (POOL) {
+                    if (I8) {
+                        const KvInt8& c8 = fa ? far_kv.q8 : q8;
+                        const int2 b = *reinterpret_cast<const int2*>(kv_head((const int8_t*) (v_too ? c8.v : c8.k), c8.cs, cell, n_kv, kvh, HD) + lane * 8);
+                        w = make_uint4((unsigned) b.x, (unsigned) b.y, kv_head((const uint16_t*) (v_too ? c8.vs : c8.ks), c8.cs, cell, n_kv, kvh, HD / 64)[lane >> 3], 0);
+                    } else {
+                        const __half* src = v_too ? (fa ? (const __half*) far_kv.v : vc) : (fa ? (const __half*) far_kv.k : kc);
+                        w = *reinterpret_cast<const uint4*>(kv_head(src, fa ? 0 : q8.cs, cell, n_kv, kvh, HD) + lane * 8);
+                    }
                 } else {
-                    const __half* src = v_too ? (fa ? (const __half*) far_kv.v : vc) : (fa ? (const __half*) far_kv.k : kc);
-                    w = *reinterpret_cast<const uint4*>(kv_head(src, fa ? 0 : q8.cs, cell, n_kv, kvh, HD) + lane * 8);
+                    const int64_t row = cell * n_kv + kvh;
+                    if (I8) {
+                        const KvInt8& c8 = fa ? far_kv.q8 : q8;
+                        const int2 b = *reinterpret_cast<const int2*>((v_too ? c8.v : c8.k) + row * HD + lane * 8);
+                        w = make_uint4((unsigned) b.x, (unsigned) b.y, (v_too ? c8.vs : c8.ks)[row * (HD / 64) + (lane >> 3)], 0);
+                    } else {
+                        const __half* src = v_too ? (fa ? (const __half*) far_kv.v : vc) : (fa ? (const __half*) far_kv.k : kc);
+                        w = *reinterpret_cast<const uint4*>(src + row * HD + lane * 8);
+                    }
                 }
             }
             if (v_too) fv[u] = w;
@@ -3211,19 +3320,19 @@ int plan_prompt_w8(int n_head, int n_kv, int64_t T, int64_t cells, size_t split_
     return best;
 }
 
-template <bool I8, bool SPLIT>
+template <bool I8, bool SPLIT, bool POOL>
 void launch_w8(dim3 grid, const float* q, const __half* kc, const __half* vc, KvInt8 q8, int n_head, int n_kv, int64_t pos0, int64_t T, float* out,
                KvFar far_kv, float2* stats, cudaStream_t st) {
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     const int dev = opt_in_device();
     if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(prompt_wmma8_kernel<I8, SPLIT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptSmemW8)) != cudaSuccess) {
+        if (cudaFuncSetAttribute(prompt_wmma8_kernel<I8, SPLIT, POOL>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptSmemW8)) != cudaSuccess) {
             basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed (tensor cores)");
             std::exit(1);
         }
         raised[dev].store(true, std::memory_order_release);
     }
-    prompt_wmma8_kernel<I8, SPLIT><<<grid, W8NTH, sizeof(PromptSmemW8), st>>>(q, kc, vc, q8, n_head, n_kv, pos0, T, out, far_kv, stats);
+    prompt_wmma8_kernel<I8, SPLIT, POOL><<<grid, W8NTH, sizeof(PromptSmemW8), st>>>(q, kc, vc, q8, n_head, n_kv, pos0, T, out, far_kv, stats);
 }
 
 void launch_prompt_wmma8(const float* q, const __half* kc, const __half* vc, KvInt8 q8, int n_head, int n_kv, int64_t pos0, int64_t T, float* out,
@@ -3232,15 +3341,16 @@ void launch_prompt_wmma8(const float* q, const __half* kc, const __half* vc, KvI
     const int splits = plan_prompt_w8(n_head, n_kv, T, pos0 + T, scratch ? split_floats : 0);
     const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv, (unsigned) splits);
     const bool i8 = q8.k != nullptr;
+    const bool pool = q8.cs != 0 || far_kv.q8.cs != 0;   // (Lapilli, v0.13) the KV pool's strides: their own kernels
     if (splits == 1) {
-        if (i8) launch_w8<true, false>(grid, q, kc, vc, q8, n_head, n_kv, pos0, T, out, far_kv, nullptr, st);
-        else launch_w8<false, false>(grid, q, kc, vc, q8, n_head, n_kv, pos0, T, out, far_kv, nullptr, st);
+        if (i8) (pool ? launch_w8<true, false, true> : launch_w8<true, false, false>)(grid, q, kc, vc, q8, n_head, n_kv, pos0, T, out, far_kv, nullptr, st);
+        else (pool ? launch_w8<false, false, true> : launch_w8<false, false, false>)(grid, q, kc, vc, q8, n_head, n_kv, pos0, T, out, far_kv, nullptr, st);
         check("gqa_prompt_attn (tensor cores)");
         return;
     }
     float2* stats = reinterpret_cast<float2*>(scratch + (size_t) splits * T * n_head * HD);
-    if (i8) launch_w8<true, true>(grid, q, kc, vc, q8, n_head, n_kv, pos0, T, scratch, far_kv, stats, st);
-    else launch_w8<false, true>(grid, q, kc, vc, q8, n_head, n_kv, pos0, T, scratch, far_kv, stats, st);
+    if (i8) (pool ? launch_w8<true, true, true> : launch_w8<true, true, false>)(grid, q, kc, vc, q8, n_head, n_kv, pos0, T, scratch, far_kv, stats, st);
+    else (pool ? launch_w8<false, true, true> : launch_w8<false, true, false>)(grid, q, kc, vc, q8, n_head, n_kv, pos0, T, scratch, far_kv, stats, st);
     check("gqa_prompt_attn (tensor cores)");
     prompt_wmma8_merge_kernel<<<dim3((unsigned) T, (unsigned) n_head), HD, 0, st>>>(scratch, stats, n_head, T, splits, out);
     check("gqa_prompt_attn (tensor cores, merge)");
@@ -3284,9 +3394,13 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     if (!q8.k8v5 && prompt_wmma_on() && WROWS % (n_head / n_kv) == 0) {   // the six-warp kernel (the parity test's reference)
         static std::atomic<bool> raised_w[64];
         const int dev = opt_in_device();
+        // (Lapilli, v0.13) the KV pool's strides: their own kernel; both opted in at once
+        const bool pool = q8.cs != 0 || far_kv.q8.cs != 0;
         if (!raised_w[dev].load(std::memory_order_acquire)) {
-            if (cudaFuncSetAttribute(prompt_wmma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptSmemW)) !=
-                cudaSuccess) {
+            if (cudaFuncSetAttribute(prompt_wmma_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptSmemW)) !=
+                    cudaSuccess ||
+                cudaFuncSetAttribute(prompt_wmma_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptSmemW)) !=
+                    cudaSuccess) {
                 basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed (tensor cores)");
                 std::exit(1);
             }
@@ -3294,8 +3408,8 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         }
         const int pb = WROWS / (n_head / n_kv);
         const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
-        prompt_wmma_kernel<<<grid, WNW * 32, sizeof(PromptSmemW), st>>>(q, (const __half*) k_cache, (const __half*) v_cache, q8, n_head,
-                                                                         n_kv, pos0, T, out, far_kv);
+        (pool ? prompt_wmma_kernel<true> : prompt_wmma_kernel<false>)<<<grid, WNW * 32, sizeof(PromptSmemW), st>>>(
+            q, (const __half*) k_cache, (const __half*) v_cache, q8, n_head, n_kv, pos0, T, out, far_kv);
         check("gqa_prompt_attn (tensor cores)");
         return;
     }

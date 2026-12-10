@@ -24,7 +24,7 @@
   <a href="#images-et-vidéo">Images et vidéo</a> ·
   <a href="#modèles-recommandés">Téléchargements</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#nouveautés-de-la-v012">Nouveautés</a> ·
+  <a href="#nouveautés-de-la-v013">Nouveautés</a> ·
   <a href="#essayé-par-la-communauté">Communauté</a> ·
   <a href="#démarrage-rapide-windows">Démarrage rapide</a> ·
   <a href="#compiler">Compiler</a> ·
@@ -662,6 +662,66 @@ Gemma 4 le canal de réflexion vide) : avant, ces deux-là relisaient toute la c
 ([mesuré](docs/benchmarks.md#long-conversations)). Dans la boucle d'un agent, les points de reprise de ses étapes quittent
 le cache avant celui du tour de l'utilisateur.
 
+## Nouveautés de la v0.13
+
+- **Sous Linux, les noyaux V100 lisent les cases de la réserve de KV là où elles sont.** Quand la carte a la gestion de
+  mémoire virtuelle du pilote, un modèle qui a une réserve de KV y prend les cases de chaque créneau au fil de sa
+  conversation (`--kv-pool`, allumée par défaut). Une V100 l'a sous Linux, pas sous Windows, où la réserve reste éteinte.
+  Les noyaux d'attention propres à la V100 de la v0.12 lisaient les cases de la réserve comme si chaque cache était seul :
+  sous Linux, le 27B n'écrivait que des « ! » (signalé sur Reddit par nebod99, avec le journal complet du moteur). Les mêmes
+  noyaux servent DaisyRose-27B et Qwen3.6-35B-A3B, et ceux de Gemma 4 avaient le même défaut. Les noyaux de la v0.13 lisent
+  chaque case là où la réserve la range. Deux nouveaux essais de parité, `gqa_pool_parity` et `gemma4_pool_parity`, rangent
+  les cases comme la réserve, sur n'importe quelle carte : ils échouent avec les noyaux de la v0.12 et passent avec ceux de
+  la v0.13. Sans la réserve, comme sous Windows, les noyaux sont ceux de la v0.12, octet pour octet (compilés avec CUDA 12.6
+  pour sm_70 et comparés) : rien n'y change. Nous n'avons pas de V100 sous Linux : la réserve elle-même n'a pas tourné ici.
+- **Compilé avec CUDA 12.8 ou 12.9, le moteur tourne sur une V100.** Avec ces versions, la v0.12 compilait pour Blackwell
+  seul les cibles qui portent les instructions FP4 et FP8 de Blackwell, or elles portent aussi des noyaux V100
+  (`window_gemm_v70.cu` et les chemins sm_70 de `q8_gemm`, `fp8_gemm`, `moe_fp4` et `fp4_dense`) : une V100 s'arrêtait
+  alors sur « no kernel image » (signalé sur Reddit par FortunaVelutLuna, quatre V100 sous Linux avec CUDA 12.9). Elles se
+  compilent maintenant pour sm_70 avec toutes les versions, leurs instructions Blackwell derrière des gardes
+  `__CUDA_ARCH__` ; avec CUDA 12.6 et 12.7, comme pour l'archive Windows, la compilation ne change pas. Vérifié en
+  compilant avec CUDA 12.9 et en lisant le code de chaque cible : chacune porte ses noyaux sm_70. Notre machine tourne avec
+  CUDA 12.6 : une compilation 12.9 n'a pas tourné ici.
+- **Une réponse entre guillemets s'arrête à son guillemet fermant**, un correctif de l'amont (`149d900ed`, de TrigrD3).
+  Quand un modèle mettait une réponse de plusieurs lignes entre guillemets droits, le serveur prenait le guillemet fermant
+  pour un ouvrant : la marque de fin de tour qui le suit (`<|im_end|>` chez les modèles Qwen) entrait dans la réponse comme
+  du texte, et la réponse continuait, parfois jusque dans un nouveau tour de l'utilisateur (signalé sur Reddit par
+  nebod99, avec le 27B). Les essais de l'amont pour cette règle passent ici et échouent sur l'ancienne. Seul change
+  l'endroit où un tour finit.
+- **Sous Linux, la vitesse du disque se voit à la lecture des messages** pour les modèles qui lisent une table dans le
+  paquet à chaque jeton (le Qwen4, le Flash-Next, Tinfield-1, le DeepSeek Coder et Hy4-flash) : le moteur la lit
+  directement sur le disque, sans passer par le cache des fichiers (`--ple-io direct`, le défaut), là où Windows passe par
+  le cache. Un utilisateur lisait un message de 24K avec le Qwen4 à 1 392 jetons/s depuis un disque NVMe et à 2 862 depuis
+  un plus rapide, et à 2 666 avec `--ple-io ram`, qui garde toute la table en mémoire dès le départ
+  ([issue n° 14](https://github.com/chris83-dev/lapilli-v100/issues/14), en anglais). Voir [Prérequis](#prérequis).
+- **La page** :
+  - **Le code en couleurs** : un bloc de code se colore quand le modèle nomme un langage que highlight.js connaît, une fois
+    le bloc fermé ; **Copy code** copie toujours le texte brut. highlight.js 11.11.1 est livré avec la page : rien ne se
+    charge depuis internet.
+  - **Une annonce quand une nouvelle version de Lapilli sort.** Une minute après son départ, puis une fois par jour, le
+    serveur demande à GitHub la dernière version publiée de ce projet : une petite requête, sans compte, sans jeton, avec
+    un nom de client générique, rien sur votre machine. La page montre alors une annonce avec un bouton vers les notes de
+    version ; fermée, elle ne revient que pour une version plus récente encore. About, **Updates**, dit ce que le serveur a
+    trouvé. Rien ne se télécharge ni ne s'installe : la mise à jour reste votre geste. `--no-update-check`, ou
+    `"update-check": false` dans la section `server` du fichier de config, l'éteint.
+  - **Default answers** (About) : l'échantillonnage (température, top-p, top-k, min-p, pénalités de présence, de fréquence
+    et de répétition) et la réflexion (effort et budget) des requêtes qui n'en donnent pas, pour toutes les applis qui
+    utilisent le serveur, gardés pour chaque modèle et appliqués sans redémarrage. Chaque valeur dit d'où elle vient : le
+    fichier du modèle, cette carte, ou la ligne de commande ou le fichier de config du serveur, qui l'emportent toujours. La
+    valeur d'une requête l'emporte aussi.
+  - **Les brouillons allumés ou éteints** (About, **Engine settings**, **Drafts**) : éteints, le modèle écrit un jeton à la
+    fois, les mêmes réponses, plus lentement.
+  - **Ce avec quoi tourne le moteur** (About, **Engine settings**, **What the engine runs with**) : chaque réglage du moteur
+    en marche, sa valeur et d'où il vient (le fichier de config, la ligne de commande, la page, le défaut, le choix des
+    cartes par le moteur ou le serveur lui-même).
+- **Les mêmes réponses et la même vitesse que la v0.12 sous Windows** : le moteur ne change que par les noyaux d'attention
+  ci-dessus. Les portes de justesse des dix modèles (le Qwen4 avec ses deux paquets) redonnent les chiffres de la v0.12
+  jusqu'à la dernière décimale, le DeepSeek Coder dans sa dispersion connue. Les vitesses d'écriture du 27B, de
+  Qwen3.6-35B-A3B (avec et sans son brouillon), d'Inkling 2 Mini et de Gemma 4, et la lecture des messages de Gemma 4, ont
+  été mesurées contre la v0.12 le même jour, en deux séances, l'ordre inversé pour la deuxième : aucune n'est plus lente de
+  plus de 0,6 % dans l'une ou l'autre séance, ce que la v0.12 elle-même bouge d'une séance à l'autre, et Qwen3.6-35B-A3B
+  sans son brouillon est 1,6 % et 0,3 % plus rapide.
+
 ## Nouveautés de la v0.12
 
 - **Qwen4-35B-A3B sur une V100**, le dixième modèle : 142 jetons/s en conversation avec son brouillon MTP, 180 en sortie
@@ -934,6 +994,12 @@ installez-y un modèle.
   26.04 avec CUDA 12.8 ; les étapes de compilation ci-dessous sont pour Windows).
 - CUDA Toolkit 12.6 à 12.9 (CUDA 13 a abandonné Volta), Visual Studio 2022 Build Tools (C++), CMake 3.24+, Python 3.10+.
 - De la mémoire vive et un SSD rapide pour les experts qui ne tiennent pas dans les cartes. Essayé avec 96 Go de mémoire.
+  Le Qwen4, le Flash-Next, Tinfield-1, le DeepSeek Coder et Hy4-flash lisent aussi une table dans le paquet à chaque jeton
+  (la table n-gram du Qwen4, la table de jetons par couche du Flash-Next, les tables engram du DeepSeek et de Hy4-flash).
+  Sous Linux, le moteur la lit directement sur le disque, sans passer par le cache des fichiers (`--ple-io direct`, le
+  défaut) : la vitesse du disque se voit à la lecture des messages ; `--ple-io ram` garde toute la table en mémoire dès le
+  départ, si la mémoire peut la tenir. Sous Windows, les lectures passent par le cache des fichiers
+  ([docs/platforms.md](docs/platforms.md#windows-limitations), en anglais).
 - Pour l'onglet Images : de la place sur le disque pour ses modèles (13 à 40 Go chacun) ; l'archive Windows contient
   `sd-server`, et l'onglet installe `ffmpeg` pour les vidéos (sous Linux : compiler `sd-server` et installer `ffmpeg`, voir
   [docs/images.md](docs/images.md)).
@@ -983,8 +1049,9 @@ gpu`). Sous Linux, des utilisateurs l'ont compilé avec les mêmes options CMake
   galerie gardées par le serveur quand on le demande (`/api/conversations/`, `/api/galerie/`) ; la carte des experts et les
   chiffres des créneaux sur `/metrics` et `/slots` ; `fit_max_tokens: true` dans une requête ramène son `max_tokens` à la
   place que laisse le contexte ; une conversation qui finit par un message de l'assistant le continue ; les réglages du
-  moteur de la page (`/api/engine-settings`) ; images et vidéos par `sd-server` (`/api/images`, et `POST
-  /v1/images/generations`).
+  moteur de la page (`/api/engine-settings`), avec les réponses par défaut des requêtes qui n'en donnent pas et
+  l'interrupteur des brouillons ; une fois par jour, la recherche d'une nouvelle version de Lapilli (`--no-update-check`
+  l'éteint) ; images et vidéos par `sd-server` (`/api/images`, et `POST /v1/images/generations`).
 - **La page de Lapilli** à `/`, avec son onglet Images ; le tableau de bord de Basalt à `/dashboard`.
 
 Les variables d'environnement `BASALT_*` ajoutées par le portage sont les interrupteurs A/B de ses mesures ; leurs valeurs par

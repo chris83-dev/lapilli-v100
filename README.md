@@ -24,7 +24,7 @@
   <a href="#images-and-video">Images and video</a> ·
   <a href="#recommended-models">Downloads</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#whats-new-in-v012">What's new</a> ·
+  <a href="#whats-new-in-v013">What's new</a> ·
   <a href="#tested-by-the-community">Community</a> ·
   <a href="#quick-start-windows">Quick start</a> ·
   <a href="#build">Build</a> ·
@@ -640,6 +640,60 @@ thinking channel): before, those two read the whole conversation again at every 
 ([measured](docs/benchmarks.md#long-conversations)). In an agent's loop, the checkpoints of its steps leave the cache before
 the checkpoint of the user's own turn.
 
+## What's new in v0.13
+
+- **Under Linux, the V100 kernels read the KV pool's cells where they are.** When the card has the driver's virtual memory
+  management, a model with a KV pool backs every slot's cells from one pool as its conversation grows (`--kv-pool`, on by
+  default). A V100 has it under Linux, not under Windows, where the pool stays off. v0.12's own V100 attention kernels read
+  the pool's cells as if each cache were alone: under Linux, the 27B wrote only "!" (reported on Reddit by nebod99, with the
+  engine's whole log). The same kernels serve DaisyRose-27B and Qwen3.6-35B-A3B, and Gemma 4's own had the same fault.
+  v0.13's kernels read each cell where the pool puts it. Two new parity tests, `gqa_pool_parity` and `gemma4_pool_parity`,
+  lay the cells out as the pool does, on any card: they fail with v0.12's kernels and pass with v0.13's. Without the pool,
+  as under Windows, the kernels are v0.12's, byte for byte (built with CUDA 12.6 for sm_70 and compared), so nothing changes
+  there. We have no V100 under Linux: the pool itself did not run here.
+- **Builds with CUDA 12.8 and 12.9 run on a V100.** With these toolkits, v0.12 built the targets that hold Blackwell's FP4
+  and FP8 instructions for Blackwell alone, but they also hold V100 kernels (`window_gemm_v70.cu` and the sm_70 paths of
+  `q8_gemm`, `fp8_gemm`, `moe_fp4` and `fp4_dense`): a V100 then stopped on "no kernel image" (reported on Reddit by
+  FortunaVelutLuna, four V100s under Linux with CUDA 12.9). They build for sm_70 with every toolkit now, their Blackwell
+  instructions behind `__CUDA_ARCH__` guards; with CUDA 12.6 and 12.7, as for the Windows archive, the build does not
+  change. Checked by building with CUDA 12.9 and reading each target's code: every one holds its sm_70 kernels. Our machine
+  runs CUDA 12.6, so a 12.9 build did not run here.
+- **An answer wrapped in quotes ends at its closing quote**, a fix from upstream (`149d900ed`, by TrigrD3). When a model
+  wrapped an answer of several lines in double quotes, the server took the closing quote for an opening one: the
+  end-of-turn marker after it (`<|im_end|>` on the Qwen models) went into the answer as text, and the reply went on,
+  sometimes into a new user turn (reported on Reddit by nebod99, with the 27B). Upstream's tests of the rule pass here and
+  fail on the old one. It changes only where a turn ends.
+- **Under Linux, the drive's speed shows in prompt reading** for the models that read a table from the pack at every token
+  (the Qwen4, the Flash-Next, Tinfield-1, the DeepSeek Coder and Hy4-flash): the engine reads it straight from the drive,
+  past the file cache (`--ple-io direct`, the default), where Windows goes through the cache. A user read a 24K prompt with
+  the Qwen4 at 1,392 tokens/s from one NVMe drive and at 2,862 from a faster one, and at 2,666 with `--ple-io ram`, which
+  locks the whole table in RAM at start ([issue #14](https://github.com/chris83-dev/lapilli-v100/issues/14)). See
+  [Requirements](#requirements).
+- **The page**:
+  - **Code in color**: a code block is colored when the model names a language that highlight.js knows, once the block is
+    closed; **Copy code** still copies the plain text. highlight.js 11.11.1 comes with the page: nothing loads from the
+    internet.
+  - **A notice when a newer Lapilli is published.** A minute after it starts, then once a day, the server asks GitHub for
+    this project's latest release: one small request, no account, no token, a generic client name, nothing about your
+    machine. The page then shows a notice with a button to the release notes; closed, it comes back only for a yet newer
+    version. About, **Updates**, says what the server found. Nothing is downloaded or installed: updating stays your own
+    step. `--no-update-check`, or `"update-check": false` in the config file's `server` section, turns it off.
+  - **Default answers** (About): the sampling (temperature, top-p, top-k, min-p, presence, frequency and repetition
+    penalties) and the thinking (effort and budget) of the requests that set none, for every app that uses the server,
+    kept for each model and applied without a restart. Each value says where it comes from: the model file, this card, or
+    the server's command line or config file, which still win. A request's own value wins too.
+  - **Drafts on or off** (About, **Engine settings**): off, the model writes one token at a time, the same answers, more
+    slowly.
+  - **What the engine runs with** (About, **Engine settings**): every setting of the running engine, its value and where it
+    comes from (the config file, the command line, the page, the default, the engine's own choice of cards or the server
+    itself).
+- **The same answers and the same speed as v0.12 under Windows**: the engine changes only in the attention kernels above.
+  The quality gates of the ten models (the Qwen4 with both packs) give v0.12's figures to the last decimal, the DeepSeek
+  Coder within its known spread. The writing speeds of the 27B, Qwen3.6-35B-A3B (with and without its drafter), Inkling 2
+  Mini and Gemma 4, and Gemma 4's prompt reading, were measured against v0.12 the same day, in two sessions, the order
+  turned for the second: none is slower by more than 0.6% in either session, which is how much v0.12 itself moves from
+  one session to the next, and Qwen3.6-35B-A3B without its drafter is 1.6% and 0.3% faster.
+
 ## What's new in v0.12
 
 - **Qwen4-35B-A3B on one V100**, the tenth model: 142 tokens/s on a conversation with its MTP drafter, 180 on structured
@@ -891,7 +945,12 @@ the start: install a model from it.
 - Windows 10 or 11 x64, or Linux (run by users with CUDA 12.6.3 in Docker, on Ubuntu 22.04, and on Ubuntu 26.04 with CUDA
   12.8; the build steps below are for Windows).
 - CUDA Toolkit 12.6 to 12.9 (CUDA 13 dropped Volta), the Visual Studio 2022 Build Tools (C++), CMake 3.24+, Python 3.10+.
-- System RAM and a fast SSD for the experts that do not fit in VRAM. Tested with 96 GB of RAM.
+- System RAM and a fast SSD for the experts that do not fit in VRAM. Tested with 96 GB of RAM. The Qwen4, the Flash-Next,
+  Tinfield-1, the DeepSeek Coder and Hy4-flash also read a table from the pack at every token (the Qwen4's n-gram table,
+  the Flash-Next's per-layer token table, the DeepSeek's and Hy4-flash's engram tables). Under Linux the engine reads it
+  straight from the drive, past the file cache (`--ple-io direct`, the default), so the drive's speed shows in prompt
+  reading; `--ple-io ram` locks the whole table in RAM at start instead, if the RAM can hold it. Under Windows the reads go
+  through the file cache ([docs/platforms.md](docs/platforms.md#windows-limitations)).
 - For the Images tab: room on the disk for its models (13 to 40 GB each); the Windows archive includes `sd-server`, and the tab
   installs `ffmpeg` for the videos (on Linux: build `sd-server` and install `ffmpeg`, see [docs/images.md](docs/images.md)).
 
@@ -938,8 +997,9 @@ options (see their reports).
   up to v0.11 (`--adapt-fixed`, off by default); the page's conversations and its gallery kept by the server when asked
   (`/api/conversations/`, `/api/galerie/`); the expert map and the slots' figures on `/metrics` and `/slots`; a request's
   `fit_max_tokens: true` cuts its `max_tokens` to the room the context leaves; a conversation that ends with an assistant
-  message continues it; the page's engine settings (`/api/engine-settings`); images and videos through `sd-server`
-  (`/api/images`, and `POST /v1/images/generations`).
+  message continues it; the page's engine settings (`/api/engine-settings`), with the default answers of the requests that
+  set none and the drafts switch; once a day, a look for a newer Lapilli release (`--no-update-check` turns it off); images
+  and videos through `sd-server` (`/api/images`, and `POST /v1/images/generations`).
 - **The Lapilli page** at `/`, with its Images tab; Basalt's dashboard at `/dashboard`.
 
 The `BASALT_*` environment variables added by the port are the A/B switches used while measuring it; their defaults are the

@@ -249,6 +249,52 @@ class TestGreedyIdentity(unittest.TestCase):
             self.assertNotIn("--adapt-swaps", other)
             self.assertEqual(other[other.index("--max-context") + 1], "4096")
 
+    def test_slots_with_repeated_request_identities(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            for i, name in enumerate(gi.PROMPTS):
+                (tmp / f"{name}.ids").write_text(f"{i + 1},10\n")
+            engine = tmp / "engine.py"
+            engine.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--batch' in args or args[args.index('--max-running') + 1] != '4':\n"
+                "    sys.exit(2)\n"
+                "if args[args.index('--max-context') + 1] != '4096':\n"
+                "    sys.exit(2)\n"
+                "print('READY', flush=True)\n"
+                "last = 0\n"
+                "for line in sys.stdin:\n"
+                "    f = line.split()\n"
+                "    if f[0] == 'QUIT':\n"
+                "        break\n"
+                "    if f[0] == 'GEN':\n"
+                "        print('T ' + f[-1].split(',')[0], flush=True)\n"
+                "        print('DONE', flush=True)\n"
+                "    elif f[0] == 'BGEN':\n"
+                "        slot, rid = int(f[1]), int(f[2])\n"
+                "        if rid <= last:\n"
+                "            print('ERR reused request identity', flush=True)\n"
+                "            continue\n"
+                "        last = rid\n"
+                "        token = int(f[-1].split(',')[0])\n"
+                "        if os.environ.get('DIFFER') and slot == 2:\n"
+                "            token += 100\n"
+                "        print(f'T {token}', flush=True)\n"
+                "        print(f'BADM {slot} 0', flush=True)\n"
+            )
+            engine.chmod(0o755)
+            argv = ["--slots", str(engine), "--model", str(tmp / "model.basalt"), "--fixtures", str(tmp),
+                    "--tokens", "1", "--", "--max-context", "4096"]
+            for differ, expected, message in ((False, 0, "GREEDY IDENTICAL"), (True, 1, "GREEDY DIFFERS")):
+                out = io.StringIO()
+                with mock.patch.dict("os.environ", {"DIFFER": "1"} if differ else {}, clear=True), \
+                        contextlib.redirect_stdout(out):
+                    self.assertEqual(gi.main(argv), expected)
+                self.assertIn("24 batch runs", out.getvalue())
+                self.assertIn(message, out.getvalue())
+
 
 class TestPplGate(unittest.TestCase):
     @staticmethod

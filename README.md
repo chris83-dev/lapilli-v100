@@ -667,8 +667,23 @@ the checkpoint of the user's own turn.
   (the Qwen4, the Flash-Next, Tinfield-1, the DeepSeek Coder and Hy4-flash): the engine reads it straight from the drive,
   past the file cache (`--ple-io direct`, the default), where Windows goes through the cache. A user read a 24K prompt with
   the Qwen4 at 1,392 tokens/s from one NVMe drive and at 2,862 from a faster one, and at 2,666 with `--ple-io ram`, which
-  locks the whole table in RAM at start ([issue #14](https://github.com/chris83-dev/lapilli-v100/issues/14)). See
-  [Requirements](#requirements).
+  locks the whole table in RAM at start ([issue #14](https://github.com/chris83-dev/lapilli-v100/issues/14)). `basalt-bench`
+  does not show it: it builds its reading prompt from one filler text, cut or repeated to each depth, whose few distinct
+  token pairs and triples stay in the engine's row cache (`--ple-row-cache`), so its reading figures are the speed with
+  those rows at hand, not on a new text. See [Requirements](#requirements).
+- **Inkling 2 reads prompts about three times as fast with an INT8 cache** (`--kv int8`), from Andrew Leech's pull request
+  #11: the prompt's attention now runs on the V100's tensor cores, through the kernel the fp16 cache already used, each INT8
+  tile turned back to fp16 on the way. On one V100, against v0.12, in two sessions: 1,079 → 2,993 tokens/s at 16K and
+  789 → 2,714 at 32K, as fast as with fp16 (2,918 and 2,603). The quality gate gives the same KLD (0.00342), and the answers
+  are the same with and without drafts. With an INT8 cache the tokens change a little against v0.12, since the sums go in
+  another order; with fp16, the kernels are v0.12's, byte for byte. `BASALT_INK_PROMPT_INT8_V70=0` returns to v0.12's
+  kernel.
+- **Two fixes from Andrew Leech for setups we can't run here.** Under Linux, a sleep, wake or close that leaves the GPU
+  driver's lock uncertain now ends the engine, instead of leaving it locked or taken for awake (pull request #6); the
+  driver's checkpoint exists only under Linux, so this never runs on our cards. With `--gpu-mode peer`, the engine loads all
+  its kernels at start: loaded on demand, a kernel could make the two cards' threads wait for each other and stall a long
+  prompt (pull request #8). Both are checked here to change nothing else: the server's tests give the same results, and the
+  speed is the same.
 - **The page**:
   - **Code in color**: a code block is colored when the model names a language that highlight.js knows, once the block is
     closed; **Copy code** still copies the plain text. highlight.js 11.11.1 comes with the page: nothing loads from the
@@ -687,12 +702,13 @@ the checkpoint of the user's own turn.
   - **What the engine runs with** (About, **Engine settings**): every setting of the running engine, its value and where it
     comes from (the config file, the command line, the page, the default, the engine's own choice of cards or the server
     itself).
-- **The same answers and the same speed as v0.12 under Windows**: the engine changes only in the attention kernels above.
-  The quality gates of the ten models (the Qwen4 with both packs) give v0.12's figures to the last decimal, the DeepSeek
-  Coder within its known spread. The writing speeds of the 27B, Qwen3.6-35B-A3B (with and without its drafter), Inkling 2
-  Mini and Gemma 4, and Gemma 4's prompt reading, were measured against v0.12 the same day, in two sessions, the order
-  turned for the second: none is slower by more than 0.6% in either session, which is how much v0.12 itself moves from
-  one session to the next, and Qwen3.6-35B-A3B without its drafter is 1.6% and 0.3% faster.
+- **The same answers and the same speed as v0.12 under Windows**, Inkling 2 with an INT8 cache aside (above): the engine
+  changes only in the attention kernels above, and in peer mode's start. The quality gates of the ten models (the Qwen4 with
+  both packs) give v0.12's figures to the last decimal, the DeepSeek Coder within its known spread. The writing speeds of
+  the 27B, Qwen3.6-35B-A3B (with and without its drafter), Inkling 2 Mini and Gemma 4, and Gemma 4's prompt reading, were
+  measured against v0.12 the same day, in two sessions, the order turned for the second: none is slower by more than 0.6% in
+  either session, which is how much v0.12 itself moves from one session to the next, and Qwen3.6-35B-A3B without its drafter
+  is 1.6% and 0.3% faster.
 
 ## What's new in v0.12
 
@@ -1026,9 +1042,10 @@ MIT, like Basalt ([LICENSE](LICENSE)). Lapilli stands on the work of others:
 
 - [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (MIT): the engine, its model families and the expert map's
   console, and the fix of the two-card expert tier in v0.12 (`a8c99e072`).
-- Andrew Leech: Inkling 2's experts on the second card a whole number of weight blocks apart (pull request #4) and
-  `batch_identity`'s note on the experts' places (pull request #9); Paul Philippov: the report on four 16 GB V100s with
-  NVLink (pull request #5).
+- Andrew Leech: Inkling 2's experts on the second card a whole number of weight blocks apart (pull request #4),
+  `batch_identity`'s note on the experts' places (pull request #9), the INT8 prompt on the V100's tensor cores (pull request
+  #11), the end of an engine whose driver lock is uncertain (pull request #6) and every kernel loaded at start in peer mode
+  (pull request #8); Paul Philippov: the report on four 16 GB V100s with NVLink (pull request #5).
 - [Strata](https://github.com/Niko1221/Strata) by Niko1221 and the Strata contributors (MIT): Basalt's origin, and the V100
   prompt-attention kernel used here.
 - [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT): the dp4a prompt products; its page's compaction and

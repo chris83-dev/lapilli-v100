@@ -689,11 +689,28 @@ le cache avant celui du tour de l'utilisateur.
   nebod99, avec le 27B). Les essais de l'amont pour cette règle passent ici et échouent sur l'ancienne. Seul change
   l'endroit où un tour finit.
 - **Sous Linux, la vitesse du disque se voit à la lecture des messages** pour les modèles qui lisent une table dans le
-  paquet à chaque jeton (le Qwen4, le Flash-Next, Tinfield-1, le DeepSeek Coder et Hy4-flash) : le moteur la lit
-  directement sur le disque, sans passer par le cache des fichiers (`--ple-io direct`, le défaut), là où Windows passe par
-  le cache. Un utilisateur lisait un message de 24K avec le Qwen4 à 1 392 jetons/s depuis un disque NVMe et à 2 862 depuis
-  un plus rapide, et à 2 666 avec `--ple-io ram`, qui garde toute la table en mémoire dès le départ
-  ([issue n° 14](https://github.com/chris83-dev/lapilli-v100/issues/14), en anglais). Voir [Prérequis](#prérequis).
+  paquet à chaque jeton (le Qwen4, le Flash-Next, Tinfield-1, le DeepSeek Coder et Hy4-flash) : le moteur la lit directement
+  sur le disque, sans passer par le cache des fichiers (`--ple-io direct`, le défaut), là où Windows passe par le cache. Un
+  utilisateur lisait un message de 24K avec le Qwen4 à 1 392 jetons/s depuis un disque NVMe et à 2 862 depuis un plus
+  rapide, et à 2 666 avec `--ple-io ram`, qui garde toute la table en mémoire dès le départ ([issue
+  n° 14](https://github.com/chris83-dev/lapilli-v100/issues/14), en anglais). `basalt-bench` ne le montre pas : il bâtit son
+  message de lecture à partir d'un seul texte de remplissage, coupé ou répété à chaque profondeur, dont les quelques paires
+  et triplets de jetons distincts restent dans le cache de lignes du moteur (`--ple-row-cache`) ; ses chiffres de lecture
+  sont donc la vitesse avec ces lignes sous la main, pas sur un texte neuf. Voir [Prérequis](#prérequis).
+- **Inkling 2 lit les messages près de trois fois plus vite avec un cache INT8** (`--kv int8`), grâce à la pull request
+  n° 11 d'Andrew Leech : l'attention du message tourne maintenant sur les cœurs tensoriels de la V100, par le noyau que le
+  cache fp16 utilisait déjà, chaque tuile INT8 remise en fp16 au passage. Sur une V100, contre la v0.12, en deux séances :
+  1 079 → 2 993 jetons/s à 16K et 789 → 2 714 à 32K, aussi vite qu'en fp16 (2 918 et 2 603). La porte de justesse donne le
+  même KLD (0,00342), et les réponses sont les mêmes avec et sans brouillon. Avec un cache INT8, les jetons changent un peu
+  par rapport à la v0.12, car les sommes se font dans un autre ordre ; en fp16, les noyaux sont ceux de la v0.12, octet pour
+  octet. `BASALT_INK_PROMPT_INT8_V70=0` revient au noyau de la v0.12.
+- **Deux correctifs d'Andrew Leech pour des montages qu'on ne peut pas faire tourner ici.** Sous Linux, une mise en veille,
+  un réveil ou une fermeture qui laisse incertain le verrou du pilote de la carte arrête maintenant le moteur, au lieu de le
+  laisser verrouillé ou de le croire réveillé (pull request n° 6) ; la sauvegarde par le pilote n'existe que sous Linux,
+  donc ce chemin ne tourne jamais sur nos cartes. Avec `--gpu-mode peer`, le moteur charge tous ses noyaux au départ :
+  chargé à la demande, un noyau pouvait faire s'attendre l'une l'autre les tâches des deux cartes et bloquer un long message
+  (pull request n° 8). Tous deux sont vérifiés ici pour ne rien changer d'autre : les essais du serveur donnent les mêmes
+  résultats, et la vitesse est la même.
 - **La page** :
   - **Le code en couleurs** : un bloc de code se colore quand le modèle nomme un langage que highlight.js connaît, une fois
     le bloc fermé ; **Copy code** copie toujours le texte brut. highlight.js 11.11.1 est livré avec la page : rien ne se
@@ -714,13 +731,13 @@ le cache avant celui du tour de l'utilisateur.
   - **Ce avec quoi tourne le moteur** (About, **Engine settings**, **What the engine runs with**) : chaque réglage du moteur
     en marche, sa valeur et d'où il vient (le fichier de config, la ligne de commande, la page, le défaut, le choix des
     cartes par le moteur ou le serveur lui-même).
-- **Les mêmes réponses et la même vitesse que la v0.12 sous Windows** : le moteur ne change que par les noyaux d'attention
-  ci-dessus. Les portes de justesse des dix modèles (le Qwen4 avec ses deux paquets) redonnent les chiffres de la v0.12
-  jusqu'à la dernière décimale, le DeepSeek Coder dans sa dispersion connue. Les vitesses d'écriture du 27B, de
-  Qwen3.6-35B-A3B (avec et sans son brouillon), d'Inkling 2 Mini et de Gemma 4, et la lecture des messages de Gemma 4, ont
-  été mesurées contre la v0.12 le même jour, en deux séances, l'ordre inversé pour la deuxième : aucune n'est plus lente de
-  plus de 0,6 % dans l'une ou l'autre séance, ce que la v0.12 elle-même bouge d'une séance à l'autre, et Qwen3.6-35B-A3B
-  sans son brouillon est 1,6 % et 0,3 % plus rapide.
+- **Les mêmes réponses et la même vitesse que la v0.12 sous Windows**, Inkling 2 avec un cache INT8 mis à part (ci-dessus) :
+  le moteur ne change que par les noyaux d'attention ci-dessus, et au départ du mode peer. Les portes de justesse des dix
+  modèles (le Qwen4 avec ses deux paquets) redonnent les chiffres de la v0.12 jusqu'à la dernière décimale, le DeepSeek
+  Coder dans sa dispersion connue. Les vitesses d'écriture du 27B, de Qwen3.6-35B-A3B (avec et sans son brouillon),
+  d'Inkling 2 Mini et de Gemma 4, et la lecture des messages de Gemma 4, ont été mesurées contre la v0.12 le même jour, en
+  deux séances, l'ordre inversé pour la deuxième : aucune n'est plus lente de plus de 0,6 % dans l'une ou l'autre séance, ce
+  que la v0.12 elle-même bouge d'une séance à l'autre, et Qwen3.6-35B-A3B sans son brouillon est 1,6 % et 0,3 % plus rapide.
 
 ## Nouveautés de la v0.12
 
@@ -1080,9 +1097,11 @@ MIT, comme Basalt ([LICENSE](LICENSE)). Lapilli repose sur le travail d'autres p
 
 - [Basalt](https://github.com/jesdga95/basalt) de Jesús Gulfo (MIT) : le moteur, ses familles de modèles et la console de la
   carte des experts, et le correctif de l'étage des experts à deux cartes de la v0.12 (`a8c99e072`).
-- Andrew Leech : les experts d'Inkling 2 sur la seconde carte, espacés d'un nombre entier de blocs de poids (pull request n°
-  4), et la note de `batch_identity` sur la place des experts (pull request n° 9) ; Paul Philippov : le rapport sur quatre
-  V100 de 16 Go reliées par NVLink (pull request n° 5).
+- Andrew Leech : les experts d'Inkling 2 sur la seconde carte, espacés d'un nombre entier de blocs de poids (pull request
+  n° 4), la note de `batch_identity` sur la place des experts (pull request n° 9), la lecture des messages INT8 sur les
+  cœurs tensoriels de la V100 (pull request n° 11), l'arrêt d'un moteur dont le verrou du pilote est incertain (pull request
+  n° 6) et tous les noyaux chargés au départ en mode peer (pull request n° 8) ; Paul Philippov : le rapport sur quatre V100
+  de 16 Go reliées par NVLink (pull request n° 5).
 - [Strata](https://github.com/Niko1221/Strata) de Niko1221 et des contributeurs de Strata (MIT) : l'origine de Basalt, et le
   noyau d'attention de lecture pour V100 utilisé ici.
 - [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT) : les produits dp4a des messages ; le résumé de conversation

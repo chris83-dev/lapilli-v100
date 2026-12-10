@@ -53,6 +53,7 @@ private:
     void finish_reap();
     basalt::platform::PipedChild child_;
     std::string buf_, log_path_;
+    uint64_t next_request_id_ = 1;
     size_t rpos_ = 0;
 };
 

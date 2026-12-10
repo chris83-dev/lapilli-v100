@@ -24,6 +24,21 @@ void check(bool ok, const std::string& what, const std::string& got = "") {
 // The stand-in: `--serve ok` logs a warning and an error line, then serves; `--serve die` logs an error line and exits;
 // `--serve lossy` starts as an engine with --route-tail-skip 7 does.
 int stand_in(const std::string& mode) {
+    if (mode == "continuous") {
+        std::printf("INFO continuous=1 batch_slots=2\nREADY 4096 stop\n");
+        std::fflush(stdout);
+        int rid = 0;
+        for (std::string line; std::getline(std::cin, line);) {
+            if (line == "QUIT") break;
+            ++rid;
+            if (line == "BGEN 0 " + std::to_string(rid) + " 8 temperature=0 4,5")
+                std::printf("BADM 0 1\nBT 0 42\nBDONE 0 1 stop 1 0 0 1\n");
+            else
+                std::printf("ERR unexpected request\n");
+            std::fflush(stdout);
+        }
+        return 0;
+    }
     if (mode == "lossy") {
         std::fprintf(stderr, "basalt: warning: lossy flags enabled, these flags will affect the accuracy of the served model\n");
         std::fprintf(stderr, "basalt: warning: --route-tail-skip 7 drops low-ranked missed experts\n");
@@ -90,6 +105,23 @@ int main(int argc, char** argv) {
         const bool up = e.start(self, {"lossy"}, log, err);
         check(up, "a start with lossy flags is a start", err);
         check(e.info["lossy"] == "--route-tail-skip", "the lossy flags are read from INFO", e.info["lossy"]);
+        e.stop();
+        std::filesystem::remove(log);
+    }
+    {
+        const std::string log = dir + "/engine_session_test_continuous.log";
+        basalt::program::Engine e;
+        std::string err;
+        const bool up = e.start(self, {"continuous"}, log, err);
+        check(up, "a continuous engine starts", err);
+        if (up) {
+            for (int i = 0; i < 2; ++i) {
+                basalt::program::Done d;
+                const bool ok = e.request(" temperature=0", 8, {4, 5}, d);
+                check(ok && d.ok && d.generated == 1 && d.finish == "stop",
+                      "continuous requests complete with distinct identities", d.err);
+            }
+        }
         e.stop();
         std::filesystem::remove(log);
     }

@@ -173,7 +173,7 @@ bool Engine::request(const std::string& keys, long long max_new, const std::vect
 // The request in slot 0 (BGEN): its prompt read and first token until BADM, then its windows until BDONE <slot> <n> <finish>
 // <ms> <accepted> <offered> <windows>, whose time is the decode's (from the admission on).
 bool Engine::slot_request(const std::string& keys, long long max_new, const std::vector<int64_t>& ids, Done& d) {
-    std::string msg = "BGEN 0 " + std::to_string(max_new) + keys + " ";
+    std::string msg = "BGEN 0 " + std::to_string(next_request_id_++) + " " + std::to_string(max_new) + keys + " ";
     for (size_t i = 0; i < ids.size(); ++i) {
         if (i) msg += ',';
         msg += std::to_string(ids[i]);

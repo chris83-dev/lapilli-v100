@@ -12,7 +12,8 @@ from prompt_yield_test import solo
 
 
 def resume_beside_short(eng, prompt, short, at):
-    eng.send("BGEN 0 8 temperature=0 more=1 " + ",".join(map(str, short)))
+    eng.rid += 1
+    eng.send(f"BGEN 0 {eng.rid} 8 temperature=0 more=1 " + ",".join(map(str, short)))
     while True:
         f = eng.read().split()
         if f[0] == "REUSED":
@@ -21,7 +22,8 @@ def resume_beside_short(eng, prompt, short, at):
         elif f[0] == "BADM":
             assert f[1] == "0" and f[2] in ("1", "2"), f
             break
-    eng.send("BGEN 1 8 temperature=0 " + ",".join(map(str, prompt)))
+    eng.rid += 1
+    eng.send(f"BGEN 1 {eng.rid} 8 temperature=0 " + ",".join(map(str, prompt)))
     short_done = long_done = resumed = False
     tokens = []
     while not (short_done and long_done):
@@ -67,7 +69,8 @@ def main():
                       "--max-context", "40000", "--spec", "0", "--no-prompt-skip", *extra], log)
         try:
             solo(eng, 0, short)
-            eng.send("BGEN 1 8 temperature=0 " + ",".join(map(str, prompt)))
+            eng.rid += 1
+            eng.send(f"BGEN 1 {eng.rid} 8 temperature=0 " + ",".join(map(str, prompt)))
             asked, at = False, -1
             while True:
                 f = eng.read().split()

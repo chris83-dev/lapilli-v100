@@ -131,6 +131,7 @@ class Engine:
 
     def __init__(self, label: str, engine_bin: str, args: list[str], logs: Path):
         self.err = open(logs / f"{label}.err", "w")
+        self.rid = 0
         self.proc = subprocess.Popen([engine_bin, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.err, text=True, bufsize=1)
 
@@ -173,7 +174,8 @@ class Engine:
                 done.add(int(f[1]))
 
         for b, ids in placement.items():
-            self.send(f"BGEN {b} {tokens} temperature=0 {ids}")
+            self.rid += 1
+            self.send(f"BGEN {b} {self.rid} {tokens} temperature=0 {ids}")
             while not (line := self.line()).startswith("BADM"):
                 take(line, b)
             if line.split()[2] == "0":   # finished in its read

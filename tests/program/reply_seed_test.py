@@ -44,7 +44,8 @@ def solo(eng: Engine, keys: str, ref: str, max_new: int) -> list[int]:
 
 
 def slot(eng: Engine, keys: str, ref: str, max_new: int) -> list[int]:
-    eng.send(f"BGEN 0 {max_new}{keys} {ref}")
+    eng.rid += 1
+    eng.send(f"BGEN 0 {eng.rid} {max_new}{keys} {ref}")
     toks: list[int] = []
     while True:
         f = eng.read().split()

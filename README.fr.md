@@ -738,6 +738,7 @@ le cache avant celui du tour de l'utilisateur.
   d'Inkling 2 Mini et de Gemma 4, et la lecture des messages de Gemma 4, ont été mesurées contre la v0.12 le même jour, en
   deux séances, l'ordre inversé pour la deuxième : aucune n'est plus lente de plus de 0,6 % dans l'une ou l'autre séance, ce
   que la v0.12 elle-même bouge d'une séance à l'autre, et Qwen3.6-35B-A3B sans son brouillon est 1,6 % et 0,3 % plus rapide.
+- **Lapilli 0.13.0** dans About et `/metrics`.
 
 ## Nouveautés de la v0.12
 

@@ -709,6 +709,7 @@ the checkpoint of the user's own turn.
   measured against v0.12 the same day, in two sessions, the order turned for the second: none is slower by more than 0.6% in
   either session, which is how much v0.12 itself moves from one session to the next, and Qwen3.6-35B-A3B without its drafter
   is 1.6% and 0.3% faster.
+- **Lapilli 0.13.0** in About and `/metrics`.
 
 ## What's new in v0.12
 

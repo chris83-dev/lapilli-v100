@@ -711,6 +711,12 @@ le cache avant celui du tour de l'utilisateur.
   chargé à la demande, un noyau pouvait faire s'attendre l'une l'autre les tâches des deux cartes et bloquer un long message
   (pull request n° 8). Tous deux sont vérifiés ici pour ne rien changer d'autre : les essais du serveur donnent les mêmes
   résultats, et la vitesse est la même.
+- **Sur un processeur sans AVX2, l'encodeur d'images ne s'arrête plus à la première image.** Avec `--vision cpu`, les
+  images passent par l'encodeur du processeur, dont les produits de matrices sont compilés pour l'AVX2 avec FMA et
+  F16C : sur un processeur qui ne les a pas, il s'arrêtait sur une instruction illégale (signalé par Igorxp5, en
+  essayant la v0.12 sur un Xeon E5-2660 v2, où l'étage processeur des experts venu de sa pull request tourne avec l'AVX
+  seul). Il refuse maintenant de démarrer et dit pourquoi ; `--vision dynamic`, le défaut, ou un numéro de carte lit les
+  images sur une carte. Nos processeurs ont l'AVX2 : le refus n'a pas tourné ici.
 - **La page** :
   - **Le code en couleurs** : un bloc de code se colore quand le modèle nomme un langage que highlight.js connaît, une fois
     le bloc fermé ; **Copy code** copie toujours le texte brut. highlight.js 11.11.1 est livré avec la page : rien ne se
@@ -1080,12 +1086,12 @@ se comporte mal sur votre carte ; `BASALT_DENSE_HGEMM=0` remet les longs message
 
 ## Pas essayé
 
-NVLink avec l'accès pair à pair allumé (un utilisateur l'a fait tourner sur quatre cartes de 16 Go : voir son rapport) ; les
-modèles autres que le Flash-Next, et l'onglet Images, sous Linux ; d'autres paquets que ceux ci-dessus (et `IQ3_S`,
+NVLink avec l'accès pair à pair allumé (un utilisateur l'a fait tourner sur quatre cartes de 16 Go : voir son rapport) ;
+les modèles autres que le Flash-Next, et l'onglet Images, sous Linux ; d'autres paquets que ceux ci-dessus (et `IQ3_S`,
 `IQ3_XXS` et des versions réentraînées du Flash-Next, lancés par des utilisateurs) ; le paquet `MX8` d'Inkling 2 Mini ;
 ERNIE-5.5-Flash et les autres modèles de l'amont absents ci-dessus ; les paquets NVFP4 de la famille du Flash-Next ; le
 partage du mélangeur GDN entre deux cartes qui ne sont pas pareilles ; un processeur sans AVX2 (le chemin AVX1, celui
-d'Igorxp5).
+d'Igorxp5, lancé par lui sur la v0.12).
 
 ## Assistance
 

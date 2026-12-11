@@ -684,6 +684,11 @@ the checkpoint of the user's own turn.
   its kernels at start: loaded on demand, a kernel could make the two cards' threads wait for each other and stall a long
   prompt (pull request #8). Both are checked here to change nothing else: the server's tests give the same results, and the
   speed is the same.
+- **On a CPU without AVX2, the image encoder no longer stops at the first picture.** With `--vision cpu`, images go
+  through the CPU encoder, whose matrix products are built for AVX2 with FMA and F16C: on a CPU without them it stopped
+  on an illegal instruction (reported by Igorxp5, from a test of v0.12 on a Xeon E5-2660 v2, where the experts' CPU tier
+  from his pull request runs with AVX alone). It now refuses to start there and says why; `--vision dynamic`, the
+  default, or a GPU number reads images on a card. Our CPUs have AVX2, so the refusal did not run here.
 - **The page**:
   - **Code in color**: a code block is colored when the model names a language that highlight.js knows, once the block is
     closed; **Copy code** still copies the plain text. highlight.js 11.11.1 comes with the page: nothing loads from the
@@ -1027,10 +1032,11 @@ Q5_K layout (and `auto` turns it on for the other models).
 
 ## Not tested
 
-NVLink with peer access on (a user ran it on four 16 GB cards: see their report); the models other than the Flash-Next, and
-the Images tab, on Linux; packs other than those above (and `IQ3_S`, `IQ3_XXS` and fine-tunes of the Flash-Next, run by
-users); the `MX8` pack of Inkling 2 Mini; ERNIE-5.5-Flash and upstream's other models not listed above; NVFP4 packs of the
-Flash-Next family; the GDN mixer split between two cards that are not alike; a CPU without AVX2 (the AVX1 path, Igorxp5's).
+NVLink with peer access on (a user ran it on four 16 GB cards: see their report); the models other than the Flash-Next,
+and the Images tab, on Linux; packs other than those above (and `IQ3_S`, `IQ3_XXS` and fine-tunes of the Flash-Next, run
+by users); the `MX8` pack of Inkling 2 Mini; ERNIE-5.5-Flash and upstream's other models not listed above; NVFP4 packs
+of the Flash-Next family; the GDN mixer split between two cards that are not alike; a CPU without AVX2 (the AVX1 path,
+Igorxp5's, run by him on v0.12).
 
 ## Support
 

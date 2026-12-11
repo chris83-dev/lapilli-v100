@@ -651,13 +651,14 @@ the checkpoint of the user's own turn.
   lay the cells out as the pool does, on any card: they fail with v0.12's kernels and pass with v0.13's. Without the pool,
   as under Windows, the kernels are v0.12's, byte for byte (built with CUDA 12.6 for sm_70 and compared), so nothing changes
   there. We have no V100 under Linux: the pool itself did not run here.
-- **Builds with CUDA 12.8 and 12.9 run on a V100.** With these toolkits, v0.12 built the targets that hold Blackwell's FP4
+- **Builds with CUDA 12.9 run on a V100.** With CUDA 12.8 and 12.9, v0.12 built the targets that hold Blackwell's FP4
   and FP8 instructions for Blackwell alone, but they also hold V100 kernels (`window_gemm_v70.cu` and the sm_70 paths of
   `q8_gemm`, `fp8_gemm`, `moe_fp4` and `fp4_dense`): a V100 then stopped on "no kernel image" (reported on Reddit by
   FortunaVelutLuna, four V100s under Linux with CUDA 12.9). They build for sm_70 with every toolkit now, their Blackwell
   instructions behind `__CUDA_ARCH__` guards; with CUDA 12.6 and 12.7, as for the Windows archive, the build does not
-  change. Checked by building with CUDA 12.9 and reading each target's code: every one holds its sm_70 kernels. Our machine
-  runs CUDA 12.6, so a 12.9 build did not run here.
+  change. A build with CUDA 12.9 then ran on our two V100s, under Windows, with 12.9's own runtime on our driver for
+  12.6: the GPU tests give the same results as a 12.6 build, the quality gates of eight models give v0.12's figures (the
+  DeepSeek within its usual spread), and the answers are the same with and without drafts. CUDA 12.8 was not tried here.
 - **An answer wrapped in quotes ends at its closing quote**, a fix from upstream (`149d900ed`, by TrigrD3). When a model
   wrapped an answer of several lines in double quotes, the server took the closing quote for an opening one: the
   end-of-turn marker after it (`<|im_end|>` on the Qwen models) went into the answer as text, and the reply went on,
@@ -684,6 +685,13 @@ the checkpoint of the user's own turn.
   its kernels at start: loaded on demand, a kernel could make the two cards' threads wait for each other and stall a long
   prompt (pull request #8). Both are checked here to change nothing else: the server's tests give the same results, and the
   speed is the same.
+- **A stop ends only the request it names**, from Andrew Leech's pull request #10. Each request in a batch slot now
+  carries an identity, and a stop names it: a stop that comes late can no longer end the request that took the slot
+  next, and a stop for an empty slot no longer holds back the other slots while one reads its prompt. The server sends
+  its stops in an order that already kept the first case away, so this is a guard. The engine's `BGEN` and `BSTOP` lines
+  change with it: a program that drives the engine itself must send the identity, as the server and `basalt-bench` do.
+  Checked on our two V100s: the batch and stop tests give the same tokens with 2 and 4 slots, with and without drafts,
+  the server's tests give the same results, and the speed is the same.
 - **On a CPU without AVX2, the image encoder no longer stops at the first picture.** With `--vision cpu`, images go
   through the CPU encoder, whose matrix products are built for AVX2 with FMA and F16C: on a CPU without them it stopped
   on an illegal instruction (reported by Igorxp5, from a test of v0.12 on a Xeon E5-2660 v2, where the experts' CPU tier
@@ -1036,7 +1044,7 @@ NVLink with peer access on (a user ran it on four 16 GB cards: see their report)
 and the Images tab, on Linux; packs other than those above (and `IQ3_S`, `IQ3_XXS` and fine-tunes of the Flash-Next, run
 by users); the `MX8` pack of Inkling 2 Mini; ERNIE-5.5-Flash and upstream's other models not listed above; NVFP4 packs
 of the Flash-Next family; the GDN mixer split between two cards that are not alike; a CPU without AVX2 (the AVX1 path,
-Igorxp5's, run by him on v0.12).
+Igorxp5's, run by him on v0.12); a build with CUDA 12.8.
 
 ## Support
 
@@ -1050,9 +1058,10 @@ MIT, like Basalt ([LICENSE](LICENSE)). Lapilli stands on the work of others:
 - [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (MIT): the engine, its model families and the expert map's
   console, and the fix of the two-card expert tier in v0.12 (`a8c99e072`).
 - Andrew Leech: Inkling 2's experts on the second card a whole number of weight blocks apart (pull request #4),
-  `batch_identity`'s note on the experts' places (pull request #9), the INT8 prompt on the V100's tensor cores (pull request
-  #11), the end of an engine whose driver lock is uncertain (pull request #6) and every kernel loaded at start in peer mode
-  (pull request #8); Paul Philippov: the report on four 16 GB V100s with NVLink (pull request #5).
+  `batch_identity`'s note on the experts' places (pull request #9), the INT8 prompt on the V100's tensor cores (pull
+  request #11), the end of an engine whose driver lock is uncertain (pull request #6), every kernel loaded at start in
+  peer mode (pull request #8) and the identity of a batch slot's request (pull request #10); Paul Philippov: the report
+  on four 16 GB V100s with NVLink (pull request #5).
 - [Strata](https://github.com/Niko1221/Strata) by Niko1221 and the Strata contributors (MIT): Basalt's origin, and the V100
   prompt-attention kernel used here.
 - [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT): the dp4a prompt products; its page's compaction and

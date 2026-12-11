@@ -674,14 +674,16 @@ le cache avant celui du tour de l'utilisateur.
   les cases comme la réserve, sur n'importe quelle carte : ils échouent avec les noyaux de la v0.12 et passent avec ceux de
   la v0.13. Sans la réserve, comme sous Windows, les noyaux sont ceux de la v0.12, octet pour octet (compilés avec CUDA 12.6
   pour sm_70 et comparés) : rien n'y change. Nous n'avons pas de V100 sous Linux : la réserve elle-même n'a pas tourné ici.
-- **Compilé avec CUDA 12.8 ou 12.9, le moteur tourne sur une V100.** Avec ces versions, la v0.12 compilait pour Blackwell
+- **Compilé avec CUDA 12.9, le moteur tourne sur une V100.** Avec CUDA 12.8 et 12.9, la v0.12 compilait pour Blackwell
   seul les cibles qui portent les instructions FP4 et FP8 de Blackwell, or elles portent aussi des noyaux V100
   (`window_gemm_v70.cu` et les chemins sm_70 de `q8_gemm`, `fp8_gemm`, `moe_fp4` et `fp4_dense`) : une V100 s'arrêtait
-  alors sur « no kernel image » (signalé sur Reddit par FortunaVelutLuna, quatre V100 sous Linux avec CUDA 12.9). Elles se
-  compilent maintenant pour sm_70 avec toutes les versions, leurs instructions Blackwell derrière des gardes
-  `__CUDA_ARCH__` ; avec CUDA 12.6 et 12.7, comme pour l'archive Windows, la compilation ne change pas. Vérifié en
-  compilant avec CUDA 12.9 et en lisant le code de chaque cible : chacune porte ses noyaux sm_70. Notre machine tourne avec
-  CUDA 12.6 : une compilation 12.9 n'a pas tourné ici.
+  alors sur « no kernel image » (signalé sur Reddit par FortunaVelutLuna, quatre V100 sous Linux avec CUDA 12.9). Elles
+  se compilent maintenant pour sm_70 avec toutes les versions, leurs instructions Blackwell derrière des gardes
+  `__CUDA_ARCH__` ; avec CUDA 12.6 et 12.7, comme pour l'archive Windows, la compilation ne change pas. Une compilation
+  avec CUDA 12.9 a ensuite tourné sur nos deux V100, sous Windows, avec les bibliothèques de la 12.9 sur notre pilote
+  prévu pour la 12.6 : les essais sur carte donnent les mêmes résultats qu'une compilation 12.6, les portes de justesse
+  de huit modèles donnent les chiffres de la v0.12 (le DeepSeek dans sa dispersion habituelle), et les réponses sont les
+  mêmes avec et sans brouillon. CUDA 12.8 n'a pas été essayé ici.
 - **Une réponse entre guillemets s'arrête à son guillemet fermant**, un correctif de l'amont (`149d900ed`, de TrigrD3).
   Quand un modèle mettait une réponse de plusieurs lignes entre guillemets droits, le serveur prenait le guillemet fermant
   pour un ouvrant : la marque de fin de tour qui le suit (`<|im_end|>` chez les modèles Qwen) entrait dans la réponse comme
@@ -711,6 +713,14 @@ le cache avant celui du tour de l'utilisateur.
   chargé à la demande, un noyau pouvait faire s'attendre l'une l'autre les tâches des deux cartes et bloquer un long message
   (pull request n° 8). Tous deux sont vérifiés ici pour ne rien changer d'autre : les essais du serveur donnent les mêmes
   résultats, et la vitesse est la même.
+- **Un arrêt ne termine que la requête qu'il nomme**, grâce à la pull request n° 10 d'Andrew Leech. Chaque requête d'un
+  créneau porte maintenant un numéro, et un arrêt le nomme : un arrêt arrivé en retard ne peut plus terminer la requête
+  qui a pris le créneau ensuite, et un arrêt pour un créneau vide ne retient plus les autres créneaux pendant que l'un
+  lit son message. Le serveur envoie ses arrêts dans un ordre qui écartait déjà le premier cas : c'est une garde. Les
+  lignes `BGEN` et `BSTOP` du moteur changent avec elle : un programme qui pilote lui-même le moteur doit envoyer le
+  numéro, comme le font le serveur et `basalt-bench`. Vérifié sur nos deux V100 : les essais des créneaux et des arrêts
+  donnent les mêmes jetons à 2 et 4 créneaux, avec et sans brouillon, les essais du serveur donnent les mêmes résultats,
+  et la vitesse est la même.
 - **Sur un processeur sans AVX2, l'encodeur d'images ne s'arrête plus à la première image.** Avec `--vision cpu`, les
   images passent par l'encodeur du processeur, dont les produits de matrices sont compilés pour l'AVX2 avec FMA et
   F16C : sur un processeur qui ne les a pas, il s'arrêtait sur une instruction illégale (signalé par Igorxp5, en
@@ -1091,7 +1101,7 @@ les modèles autres que le Flash-Next, et l'onglet Images, sous Linux ; d'autres
 `IQ3_XXS` et des versions réentraînées du Flash-Next, lancés par des utilisateurs) ; le paquet `MX8` d'Inkling 2 Mini ;
 ERNIE-5.5-Flash et les autres modèles de l'amont absents ci-dessus ; les paquets NVFP4 de la famille du Flash-Next ; le
 partage du mélangeur GDN entre deux cartes qui ne sont pas pareilles ; un processeur sans AVX2 (le chemin AVX1, celui
-d'Igorxp5, lancé par lui sur la v0.12).
+d'Igorxp5, lancé par lui sur la v0.12) ; une compilation avec CUDA 12.8.
 
 ## Assistance
 
@@ -1104,11 +1114,12 @@ MIT, comme Basalt ([LICENSE](LICENSE)). Lapilli repose sur le travail d'autres p
 
 - [Basalt](https://github.com/jesdga95/basalt) de Jesús Gulfo (MIT) : le moteur, ses familles de modèles et la console de la
   carte des experts, et le correctif de l'étage des experts à deux cartes de la v0.12 (`a8c99e072`).
-- Andrew Leech : les experts d'Inkling 2 sur la seconde carte, espacés d'un nombre entier de blocs de poids (pull request
-  n° 4), la note de `batch_identity` sur la place des experts (pull request n° 9), la lecture des messages INT8 sur les
-  cœurs tensoriels de la V100 (pull request n° 11), l'arrêt d'un moteur dont le verrou du pilote est incertain (pull request
-  n° 6) et tous les noyaux chargés au départ en mode peer (pull request n° 8) ; Paul Philippov : le rapport sur quatre V100
-  de 16 Go reliées par NVLink (pull request n° 5).
+- Andrew Leech : les experts d'Inkling 2 sur la seconde carte, espacés d'un nombre entier de blocs de poids (pull
+  request n° 4), la note de `batch_identity` sur la place des experts (pull request n° 9), la lecture des messages INT8
+  sur les cœurs tensoriels de la V100 (pull request n° 11), l'arrêt d'un moteur dont le verrou du pilote est incertain
+  (pull request n° 6), tous les noyaux chargés au départ en mode peer (pull request n° 8) et le numéro de la requête
+  d'un créneau (pull request n° 10) ; Paul Philippov : le rapport sur quatre V100 de 16 Go reliées par NVLink (pull
+  request n° 5).
 - [Strata](https://github.com/Niko1221/Strata) de Niko1221 et des contributeurs de Strata (MIT) : l'origine de Basalt, et le
   noyau d'attention de lecture pour V100 utilisé ici.
 - [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT) : les produits dp4a des messages ; le résumé de conversation

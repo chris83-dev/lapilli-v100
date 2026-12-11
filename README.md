@@ -674,11 +674,11 @@ the checkpoint of the user's own turn.
   those rows at hand, not on a new text. See [Requirements](#requirements).
 - **Inkling 2 reads prompts about three times as fast with an INT8 cache** (`--kv int8`), from Andrew Leech's pull request
   #11: the prompt's attention now runs on the V100's tensor cores, through the kernel the fp16 cache already used, each INT8
-  tile turned back to fp16 on the way. On one V100, against v0.12, in two sessions: 1,079 → 2,993 tokens/s at 16K and
-  789 → 2,714 at 32K, as fast as with fp16 (2,918 and 2,603). The quality gate gives the same KLD (0.00342), and the answers
-  are the same with and without drafts. With an INT8 cache the tokens change a little against v0.12, since the sums go in
-  another order; with fp16, the kernels are v0.12's, byte for byte. `BASALT_INK_PROMPT_INT8_V70=0` returns to v0.12's
-  kernel.
+  tile turned back to fp16 on the way. On one V100, against v0.12, in two sessions: 1,079 → 2,998 tokens/s at 16K and
+  789 → 2,726 at 32K, as fast as with fp16 (2,918 and 2,603). Writing keeps v0.12's speed, with and without drafts. The
+  quality gate gives KLD 0.00336, same top-1 97.45%, against v0.12's 0.00342 and 97.60%, and the answers are the same with
+  and without drafts. With an INT8 cache the tokens change a little against v0.12, since the sums go in another order; with
+  fp16, the kernels are v0.12's, byte for byte. `BASALT_INK_PROMPT_INT8_V70=0` returns to v0.12's kernel.
 - **Two fixes from Andrew Leech for setups we can't run here.** Under Linux, a sleep, wake or close that leaves the GPU
   driver's lock uncertain now ends the engine, instead of leaving it locked or taken for awake (pull request #6); the
   driver's checkpoint exists only under Linux, so this never runs on our cards. With `--gpu-mode peer`, the engine loads all
@@ -716,12 +716,16 @@ the checkpoint of the user's own turn.
     comes from (the config file, the command line, the page, the default, the engine's own choice of cards or the server
     itself).
 - **The same answers and the same speed as v0.12 under Windows**, Inkling 2 with an INT8 cache aside (above): the engine
-  changes only in the attention kernels above, and in peer mode's start. The quality gates of the ten models (the Qwen4 with
-  both packs) give v0.12's figures to the last decimal, the DeepSeek Coder within its known spread. The writing speeds of
-  the 27B, Qwen3.6-35B-A3B (with and without its drafter), Inkling 2 Mini and Gemma 4, and Gemma 4's prompt reading, were
-  measured against v0.12 the same day, in two sessions, the order turned for the second: none is slower by more than 0.6% in
-  either session, which is how much v0.12 itself moves from one session to the next, and Qwen3.6-35B-A3B without its drafter
-  is 1.6% and 0.3% faster.
+  changes only in the attention kernels above, in peer mode's start, in the identity of batch requests and in the CPU image
+  encoder's check. The quality gates of the ten models (the Qwen4 with both packs) give v0.12's figures to the last
+  decimal, the DeepSeek Coder within its known spread. Six models give v0.12's answers to the eight prompts of the bench,
+  byte for byte, with and without drafts: the 27B, DaisyRose-27B, Qwen3.6-35B-A3B, Gemma 4, Inkling 2 Mini and the Qwen4
+  with both packs (112 answers). The writing speeds of the 27B, Qwen3.6-35B-A3B (with and without its drafter),
+  Inkling 2 Mini and Gemma 4, and Gemma 4's prompt reading, were measured against v0.12 the same day, in two sessions, the
+  order turned for the second: none is slower by more than 0.7% in either session, while v0.12 itself moves by up to 1.4%
+  from one session to the next. Qwen3.6-35B-A3B without its drafter, the only one slower in both sessions (by 0.4 to
+  0.6%), was measured in four more sessions: over six loads of each engine, their means differ by 0.06% at most, and each
+  engine moves by up to 2% from one load to the next.
 - **Lapilli 0.13.0** in About and `/metrics`.
 
 ## What's new in v0.12

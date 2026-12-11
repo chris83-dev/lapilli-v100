@@ -702,10 +702,11 @@ le cache avant celui du tour de l'utilisateur.
 - **Inkling 2 lit les messages près de trois fois plus vite avec un cache INT8** (`--kv int8`), grâce à la pull request
   n° 11 d'Andrew Leech : l'attention du message tourne maintenant sur les cœurs tensoriels de la V100, par le noyau que le
   cache fp16 utilisait déjà, chaque tuile INT8 remise en fp16 au passage. Sur une V100, contre la v0.12, en deux séances :
-  1 079 → 2 993 jetons/s à 16K et 789 → 2 714 à 32K, aussi vite qu'en fp16 (2 918 et 2 603). La porte de justesse donne le
-  même KLD (0,00342), et les réponses sont les mêmes avec et sans brouillon. Avec un cache INT8, les jetons changent un peu
-  par rapport à la v0.12, car les sommes se font dans un autre ordre ; en fp16, les noyaux sont ceux de la v0.12, octet pour
-  octet. `BASALT_INK_PROMPT_INT8_V70=0` revient au noyau de la v0.12.
+  1 079 → 2 998 jetons/s à 16K et 789 → 2 726 à 32K, aussi vite qu'en fp16 (2 918 et 2 603). L'écriture garde la vitesse de
+  la v0.12, avec et sans brouillon. La porte de justesse donne KLD 0,00336, même 1er choix 97,45 %, contre 0,00342 et
+  97,60 % pour la v0.12, et les réponses sont les mêmes avec et sans brouillon. Avec un cache INT8, les jetons changent un
+  peu par rapport à la v0.12, car les sommes se font dans un autre ordre ; en fp16, les noyaux sont ceux de la v0.12, octet
+  pour octet. `BASALT_INK_PROMPT_INT8_V70=0` revient au noyau de la v0.12.
 - **Deux correctifs d'Andrew Leech pour des montages qu'on ne peut pas faire tourner ici.** Sous Linux, une mise en veille,
   un réveil ou une fermeture qui laisse incertain le verrou du pilote de la carte arrête maintenant le moteur, au lieu de le
   laisser verrouillé ou de le croire réveillé (pull request n° 6) ; la sauvegarde par le pilote n'existe que sous Linux,
@@ -748,12 +749,17 @@ le cache avant celui du tour de l'utilisateur.
     en marche, sa valeur et d'où il vient (le fichier de config, la ligne de commande, la page, le défaut, le choix des
     cartes par le moteur ou le serveur lui-même).
 - **Les mêmes réponses et la même vitesse que la v0.12 sous Windows**, Inkling 2 avec un cache INT8 mis à part (ci-dessus) :
-  le moteur ne change que par les noyaux d'attention ci-dessus, et au départ du mode peer. Les portes de justesse des dix
-  modèles (le Qwen4 avec ses deux paquets) redonnent les chiffres de la v0.12 jusqu'à la dernière décimale, le DeepSeek
-  Coder dans sa dispersion connue. Les vitesses d'écriture du 27B, de Qwen3.6-35B-A3B (avec et sans son brouillon),
+  le moteur ne change que par les noyaux d'attention ci-dessus, au départ du mode peer, par le numéro des requêtes des
+  créneaux et par la vérification de l'encodeur d'images du processeur. Les portes de justesse des dix modèles (le Qwen4
+  avec ses deux paquets) redonnent les chiffres de la v0.12 jusqu'à la dernière décimale, le DeepSeek Coder dans sa
+  dispersion connue. Six modèles redonnent, octet pour octet, les réponses de la v0.12 aux huit consignes du banc, avec et
+  sans brouillon : le 27B, DaisyRose-27B, Qwen3.6-35B-A3B, Gemma 4, Inkling 2 Mini et le Qwen4 avec ses deux paquets
+  (112 réponses). Les vitesses d'écriture du 27B, de Qwen3.6-35B-A3B (avec et sans son brouillon),
   d'Inkling 2 Mini et de Gemma 4, et la lecture des messages de Gemma 4, ont été mesurées contre la v0.12 le même jour, en
-  deux séances, l'ordre inversé pour la deuxième : aucune n'est plus lente de plus de 0,6 % dans l'une ou l'autre séance, ce
-  que la v0.12 elle-même bouge d'une séance à l'autre, et Qwen3.6-35B-A3B sans son brouillon est 1,6 % et 0,3 % plus rapide.
+  deux séances, l'ordre inversé pour la deuxième : aucune n'est plus lente de plus de 0,7 % dans l'une ou l'autre séance,
+  quand la v0.12 elle-même bouge jusqu'à 1,4 % d'une séance à l'autre. Qwen3.6-35B-A3B sans son brouillon, le seul plus
+  lent dans les deux séances (de 0,4 à 0,6 %), a été mesuré dans quatre séances de plus : sur six chargements de chaque
+  moteur, leurs moyennes diffèrent de 0,06 % au plus, et chaque moteur bouge jusqu'à 2 % d'un chargement à l'autre.
 - **Lapilli 0.13.0** dans About et `/metrics`.
 
 ## Nouveautés de la v0.12

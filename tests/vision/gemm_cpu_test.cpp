@@ -1,6 +1,8 @@
 // tests/vision/gemm_cpu_test.cpp - correctness, edge-case, invariance, and optional --bench tests for vision CPU GEMM.
 #include "gemm_cpu.hpp"
 
+#include "basalt/vision/encoder_cpu.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -165,6 +167,10 @@ int run_bench(int threads) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (!cpu_encoder_supported()) {   // (Lapilli) gemm_cpu.cpp is built for AVX2 with FMA and F16C (skip: SKIP_RETURN_CODE)
+        std::printf("vision_gemm_cpu_test SKIPPED: this CPU lacks AVX2 with FMA and F16C\n");
+        return 77;
+    }
     if (argc >= 2 && std::string(argv[1]) == "--bench") {
         const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
         const int threads = argc >= 3 ? std::max(1, std::atoi(argv[2])) : hw;

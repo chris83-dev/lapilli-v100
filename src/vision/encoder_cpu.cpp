@@ -94,6 +94,27 @@ void attend_all(const float* qkv, int n, int E, int H, float kq, std::vector<flo
 
 }  // namespace
 
+bool cpu_encoder_supported() {
+#if defined(BASALT_ARCH_X86)
+    // the bits the engine's CPU expert kernels ask for (cpu_avx2_ok), the ones gemm_cpu.cpp is built for
+    static const bool ok = [] {
+        unsigned r[4] = {0, 0, 0, 0};
+        platform::cpuid(0, 0, r);
+        if (r[0] < 7u) return false;
+        platform::cpuid(1, 0, r);
+        const unsigned ecx1 = r[2];
+        // FMA (12), OSXSAVE (27), AVX (28), F16C (29)
+        if (!((ecx1 >> 12) & 1u) || !((ecx1 >> 27) & 1u) || !((ecx1 >> 28) & 1u) || !((ecx1 >> 29) & 1u)) return false;
+        if ((platform::xgetbv0() & 0x6) != 0x6) return false;   // the OS saves the SSE and AVX state
+        platform::cpuid(7, 0, r);
+        return ((r[1] >> 5) & 1u) != 0;                          // AVX2
+    }();
+    return ok;
+#else
+    return true;
+#endif
+}
+
 bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_quirks, std::string& err) {
     mp_ = nullptr;
     layers_.clear();
@@ -110,6 +131,11 @@ bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_q
     f16_ = f16_quirks;
     threads_ = threads > 0 ? threads : (int) std::max(1u, std::thread::hardware_concurrency());
     round_ = round_bf16;
+    if (!cpu_encoder_supported()) {
+        err = "this CPU has no AVX2 with FMA and F16C, which the CPU image encoder needs: give --vision dynamic or a GPU "
+              "number to read images on a GPU";
+        return false;
+    }
     const Hparams& h = mp.hp();
     if (mp.find("v.class_embd")) {
         if (!init_cls(mp, err)) return false;

@@ -1222,6 +1222,7 @@ if(BUILD_TESTING)
   target_include_directories(vision_gemm_cpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/vision)
   target_link_libraries(vision_gemm_cpu_test PRIVATE vision_core warnings)
   basalt_cpu_test(NAME vision_gemm_cpu_test COMMAND vision_gemm_cpu_test)
+  set_tests_properties(vision_gemm_cpu_test PROPERTIES SKIP_RETURN_CODE 77)   # (Lapilli) a CPU without AVX2
   if(BASALT_MODEL_HY4FLASH)
     basalt_gpu_test(NAME hy4_encoder_parity COMMAND hy4_encoder_parity)
   endif()

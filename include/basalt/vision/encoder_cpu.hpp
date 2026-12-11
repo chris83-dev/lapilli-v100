@@ -18,6 +18,11 @@ namespace basalt::vision {
 /// class-token tower gives "pre_ln" (its sequence after the pre-norm) instead of "post_ln", its rows the class token first.
 using TapFn = std::function<void(const std::string& name, const float* data, size_t n)>;
 
+/// (Lapilli) Whether this CPU can run the CPU encoder. On x86-64 its matrix products (gemm_cpu.cpp) are built for AVX2
+/// with FMA and F16C and check nothing at run time, so a CPU without them stopped at the first picture (an illegal
+/// instruction); CpuEncoder::init now refuses with the reason instead. The Arm64 build has its NEON product.
+bool cpu_encoder_supported();
+
 class CpuEncoder {
 public:
     /// `mp` must outlive the encoder.  threads <= 0: all cores.

@@ -40,6 +40,7 @@ class Engine:
     def __init__(self, cmd: list[str], log_path: Path):
         self.log_path = log_path
         self.log = open(log_path, "w")
+        self.rid = 0   # the identity of the latest BGEN
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1)
         while True:
             line = self.p.stdout.readline()
@@ -103,7 +104,8 @@ def run_slots(eng: Engine, jobs: list[tuple[int, int, list[int]]]) -> dict[int, 
         return None
 
     for b, max_new, ids in jobs:
-        eng.send(f"BGEN {b} {max_new} {','.join(str(t) for t in ids)}")
+        eng.rid += 1
+        eng.send(f"BGEN {b} {eng.rid} {max_new} {','.join(str(t) for t in ids)}")
         while handle(eng.read(), b) != b:
             pass
     while live:

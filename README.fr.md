@@ -637,7 +637,9 @@ largeur de morceau (`prefill_width_test`) : sur une V100, une de ses quatre form
 valable à toutes les largeurs, elle garde donc le choix de cuBLAS à chaque largeur, comme toutes les formes avant. Pour les
 modèles d'une carte, chaque ligne d'un produit donne les mêmes bits quelle que soit la largeur de sa fenêtre : un brouillon
 change la vitesse, jamais la réponse ; à deux cartes, c'est vrai pour une place donnée des experts, qui par défaut bouge
-pendant l'écriture (`--adapt-fixed` la fige).
+pendant l'écriture (`--adapt-fixed` la fige). De même sur une carte quand ses experts n'y tiennent pas tous, comme le
+Qwen4 à 1M de contexte (les trois quarts en RAM) : une réponse peut alors changer d'un passage à l'autre, même avec la même
+graine, sauf si la ligne du modèle dans le fichier de config porte `"adapt-fixed": true`.
 
 **Conversations reprises** (mesurées avec les v0.8 et v0.9). Par défaut, une conversation reprise de son cache ne lit que
 ses nouveaux jetons, le plus rapide : sa réponse peut différer dans les derniers bits de la même conversation lue depuis son
@@ -760,6 +762,9 @@ le cache avant celui du tour de l'utilisateur.
   quand la v0.12 elle-même bouge jusqu'à 1,4 % d'une séance à l'autre. Qwen3.6-35B-A3B sans son brouillon, le seul plus
   lent dans les deux séances (de 0,4 à 0,6 %), a été mesuré dans quatre séances de plus : sur six chargements de chaque
   moteur, leurs moyennes diffèrent de 0,06 % au plus, et chaque moteur bouge jusqu'à 2 % d'un chargement à l'autre.
+- **Merci à Andrew Leech et à nebod99.** Andrew Leech, notre testeur le plus acharné, a envoyé quatre des changements de
+  cette version (pull requests n° 6, 8, 10 et 11) et fait plus que quiconque pour améliorer le moteur ; les rapports de
+  nebod99 sous Linux ont mené à deux de ses correctifs (les cases de la réserve de KV et une réponse entre guillemets).
 - **Lapilli 0.13.0** dans About et `/metrics`.
 
 ## Nouveautés de la v0.12
@@ -1119,7 +1124,8 @@ ni de mise à jour. Les tickets peuvent être lus, mais peuvent rester sans rép
 MIT, comme Basalt ([LICENSE](LICENSE)). Lapilli repose sur le travail d'autres personnes :
 
 - [Basalt](https://github.com/jesdga95/basalt) de Jesús Gulfo (MIT) : le moteur, ses familles de modèles et la console de la
-  carte des experts, et le correctif de l'étage des experts à deux cartes de la v0.12 (`a8c99e072`).
+  carte des experts, et le correctif de l'étage des experts à deux cartes de la v0.12 (`a8c99e072`) ; le correctif de
+  l'amont de TrigrD3 pour une réponse entre guillemets, dans la v0.13 (`149d900ed`).
 - Andrew Leech : les experts d'Inkling 2 sur la seconde carte, espacés d'un nombre entier de blocs de poids (pull
   request n° 4), la note de `batch_identity` sur la place des experts (pull request n° 9), la lecture des messages INT8
   sur les cœurs tensoriels de la V100 (pull request n° 11), l'arrêt d'un moteur dont le verrou du pilote est incertain
@@ -1142,8 +1148,9 @@ MIT, comme Basalt ([LICENSE](LICENSE)). Lapilli repose sur le travail d'autres p
   [z-lab](https://huggingface.co/z-lab) (DFlash 2), [incoai](https://huggingface.co/incoai) (le DFlash 2 d'Inkling),
   lightx2v (le LoRA Lightning), leejet, QuantStack, city96 et mradermacher (des fichiers GGUF), jesdga (les paquets de
   Basalt).
-- [marked](https://github.com/markedjs/marked) (MIT) : la mise en forme du texte de la page. Police Geist (SIL Open Font
-  License).
+- [marked](https://github.com/markedjs/marked) (MIT) : la mise en forme du texte de la page ;
+  [highlight.js](https://github.com/highlightjs/highlight.js) (BSD 3-Clause) : les couleurs de ses blocs de code. Police
+  Geist (SIL Open Font License).
 
 Toutes les mentions sont dans [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES). Le README de Basalt, avec ses modèles et sa
 documentation, est sur [github.com/jesdga95/basalt](https://github.com/jesdga95/basalt) ; le dossier `docs/` de ce dépôt est

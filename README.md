@@ -616,7 +616,10 @@ two cards alike; and upstream's new check that a prompt's products give the same
 (`prefill_width_test`): on a V100 one of its four shapes, 640 × 2560, has no cuBLAS algorithm valid at every width, so it
 keeps cuBLAS's choice at each width, as every shape did before. For the models of one card, every row of a product gives the
 same bits whatever the width of its window, so a drafter changes the speed, never the answer; on two cards that holds for a
-given place of the experts, which by default moves as the model writes (`--adapt-fixed` keeps it fixed).
+given place of the experts, which by default moves as the model writes (`--adapt-fixed` keeps it fixed). The same goes for
+one card when its experts do not all fit on it, as with the Qwen4 at a 1M context (three quarters of them in RAM): an answer
+can then change from one run to the next, even with the same seed, unless the model's line in the config file sets
+`"adapt-fixed": true`.
 
 **Continued conversations** (measured with v0.8 and v0.9). By default a conversation continued from the cache reads only its
 new tokens, the fastest: its answer can differ in the last bits from the same conversation read from its start (a different
@@ -726,6 +729,9 @@ the checkpoint of the user's own turn.
   from one session to the next. Qwen3.6-35B-A3B without its drafter, the only one slower in both sessions (by 0.4 to
   0.6%), was measured in four more sessions: over six loads of each engine, their means differ by 0.06% at most, and each
   engine moves by up to 2% from one load to the next.
+- **Thank you, Andrew Leech and nebod99.** Andrew Leech, our most tireless tester, sent four of this version's changes
+  (pull requests #6, #8, #10 and #11) and does more than anyone to improve the engine; nebod99's reports from Linux led
+  to two of its fixes (the KV pool's cells and an answer wrapped in quotes).
 - **Lapilli 0.13.0** in About and `/metrics`.
 
 ## What's new in v0.12
@@ -1060,7 +1066,8 @@ may be read, but may not get an answer.
 MIT, like Basalt ([LICENSE](LICENSE)). Lapilli stands on the work of others:
 
 - [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (MIT): the engine, its model families and the expert map's
-  console, and the fix of the two-card expert tier in v0.12 (`a8c99e072`).
+  console, and the fix of the two-card expert tier in v0.12 (`a8c99e072`); TrigrD3's upstream fix of an answer wrapped in
+  quotes in v0.13 (`149d900ed`).
 - Andrew Leech: Inkling 2's experts on the second card a whole number of weight blocks apart (pull request #4),
   `batch_identity`'s note on the experts' places (pull request #9), the INT8 prompt on the V100's tensor cores (pull
   request #11), the end of an engine whose driver lock is uncertain (pull request #6), every kernel loaded at start in
@@ -1081,7 +1088,9 @@ MIT, like Basalt ([LICENSE](LICENSE)). Lapilli stands on the work of others:
   [Unsloth](https://huggingface.co/unsloth) (the DSpark drafter, LTX-2.3 and other files in GGUF),
   [z-lab](https://huggingface.co/z-lab) (DFlash 2), [incoai](https://huggingface.co/incoai) (Inkling's DFlash 2), lightx2v
   (the Lightning LoRA), leejet, QuantStack, city96 and mradermacher (GGUF files), jesdga (the Basalt packs).
-- [marked](https://github.com/markedjs/marked) (MIT): the chat page's text formatting. Geist font (SIL Open Font License).
+- [marked](https://github.com/markedjs/marked) (MIT): the chat page's text formatting;
+  [highlight.js](https://github.com/highlightjs/highlight.js) (BSD 3-Clause): the colors of its code blocks. Geist font (SIL
+  Open Font License).
 
 Every notice is in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES). Basalt's own README, with its models and documentation, is at
 [github.com/jesdga95/basalt](https://github.com/jesdga95/basalt); this repository's `docs/` is Basalt's documentation, written

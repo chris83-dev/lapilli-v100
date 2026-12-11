@@ -5,6 +5,8 @@ namespace {
 
 constexpr int HD = 256;          // head_dim
 constexpr int G = Q4_SHAPE.heads / 2;            // query heads per KV head
+static_assert(G > 0 && G <= 16, "draft attention supports up to 16 query heads per KV head");
+constexpr int RB = (G + 7) / 8;
 constexpr int CHUNK = 64;        // cells per block (the reference's chunk: the partial sums depend on it)
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
@@ -458,6 +460,18 @@ struct DSmem {
     float alpha[16];
     int row[DCH];
 };
+// The native path uses buffer 0 for tiles and aliases buffer 1 for query and score partials.
+static_assert(sizeof(float[4][RB * 8][DT + 4]) <= sizeof(((DSmem*) nullptr)->k[1]), "score partials fit K buffer");
+static_assert(sizeof(__half[RB * 8][HD]) <= sizeof(((DSmem*) nullptr)->v[1]), "queries fit V buffer");
+
+__device__ __forceinline__ void draft_mma884(float (&c)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
+    basalt::kernels::mma884(c, a0, a1, b0, b1);
+#else
+    __trap();
+#endif
+}
+
 
 __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
     const __half2 h = __floats2half2_rn(a, b);
@@ -469,6 +483,7 @@ __device__ __forceinline__ void mma_16816(float* d, const uint32_t* a, uint32_t 
 __device__ __forceinline__ void cp_async_commit() { basalt::volta::cp_async_commit(); }
 template <int N> __device__ __forceinline__ void cp_async_wait() { basalt::volta::cp_async_wait<N>(); }
 
+template <bool NATIVE70>
 __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     DSmem& sm = *reinterpret_cast<DSmem*>(smem_raw);
@@ -483,6 +498,9 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
     float* part_m = part_acc + (size_t) a.n_chunks * a.n_kv_heads * G * HD;
     float* part_l = part_m + (size_t) a.n_chunks * a.n_kv_heads * G;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, c4 = lane & 3, g8 = lane >> 2;
+    const int qp = (lane >> 2) & 3, jj = basalt::kernels::mma884_ab_index(lane);
+    auto* part70 = reinterpret_cast<float (*)[RB * 8][DT + 4]>(sm.k[1]);
+    auto* q70 = reinterpret_cast<__half (*)[HD]>(sm.v[1]);
     const int n_ids = __ldg(step + kStepWidth);
     const int c0 = chunk * (DT * draft_tpc(n_ids));
     const int n_here = min(DT * draft_tpc(n_ids), n_ids - c0);
@@ -498,6 +516,10 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
         sm.row[i] = r;
     }
     for (int i = t; i < 16 * (DT + 8); i += DTHREADS) (&sm.p[0][0])[i] = __float2half(0.0f);
+    if constexpr (NATIVE70) {
+        for (int i = t; i < RB * 8 * HD; i += DTHREADS)
+            q70[i / HD][i % HD] = __float2half_rn(i / HD < G ? q[i] : 0.0f);
+    }
     __syncthreads();
     const unsigned char* kb = (const unsigned char*) pools.k_q;
     const unsigned char* vb = (const unsigned char*) pools.v_q;
@@ -506,6 +528,7 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
             const int c = i / (HD / 16), j = i % (HD / 16);
             const int r = sm.row[ti * DT + c];
             if (r < 0) {
+                if constexpr (NATIVE70) *reinterpret_cast<uint4*>(&sm.k[buf][c][j * 16]) = make_uint4(0, 0, 0, 0);
                 *reinterpret_cast<uint4*>(&sm.v[buf][c][j * 16]) = make_uint4(0, 0, 0, 0);
                 continue;
             }
@@ -520,36 +543,51 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
                 else cp_async8(&sm.vs[buf][c][0], pools.v_scale + (size_t) r * NSC);
             } else if (t >= DT) {
                 *reinterpret_cast<uint2*>(&sm.vs[buf][c][0]) = make_uint2(0, 0);
+            } else if constexpr (NATIVE70) {
+                *reinterpret_cast<uint2*>(&sm.ks[buf][c][0]) = make_uint2(0, 0);
             }
         }
     };
-    // the query rows as the A operand: 12 heads, rows 12..15 zero
+    // The query rows as the A operand, padded to 16 heads.
     uint32_t qa[HD / 16][4];
+    if constexpr (!NATIVE70) {
 #pragma unroll
-    for (int s = 0; s < HD / 16; ++s) {
-        const int d0 = 16 * s + 2 * c4;
-        const float2 x0 = *reinterpret_cast<const float2*>(q + (size_t) g8 * HD + d0);
-        const float2 x2 = *reinterpret_cast<const float2*>(q + (size_t) g8 * HD + d0 + 8);
-        float2 x1 = make_float2(0.0f, 0.0f), x3 = x1;
-        if (g8 + 8 < G) {
-            x1 = *reinterpret_cast<const float2*>(q + (size_t) (g8 + 8) * HD + d0);
-            x3 = *reinterpret_cast<const float2*>(q + (size_t) (g8 + 8) * HD + d0 + 8);
+        for (int s = 0; s < HD / 16; ++s) {
+            const int d0 = 16 * s + 2 * c4;
+            const float2 x0 = *reinterpret_cast<const float2*>(q + (size_t) g8 * HD + d0);
+            const float2 x2 = *reinterpret_cast<const float2*>(q + (size_t) g8 * HD + d0 + 8);
+            float2 x1 = make_float2(0.0f, 0.0f), x3 = x1;
+            if (g8 + 8 < G) {
+                x1 = *reinterpret_cast<const float2*>(q + (size_t) (g8 + 8) * HD + d0);
+                x3 = *reinterpret_cast<const float2*>(q + (size_t) (g8 + 8) * HD + d0 + 8);
+            }
+            qa[s][0] = pack_h2(x0.x, x0.y); qa[s][1] = pack_h2(x1.x, x1.y);
+            qa[s][2] = pack_h2(x2.x, x2.y); qa[s][3] = pack_h2(x3.x, x3.y);
         }
-        qa[s][0] = pack_h2(x0.x, x0.y); qa[s][1] = pack_h2(x1.x, x1.y);
-        qa[s][2] = pack_h2(x2.x, x2.y); qa[s][3] = pack_h2(x3.x, x3.y);
     }
     float o[4][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float o70[RB][8];
+#pragma unroll
+    for (int rb = 0; rb < RB; ++rb)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o70[rb][i] = 0.0f;
     float m_run[2], l_run[2];
 #pragma unroll
     for (int j = 0; j < 2; ++j) { m_run[j] = -FLT_MAX; l_run[j] = 0.0f; }
     const int ntiles = (n_here + DT - 1) / DT;
-    load_tile(0, 0);
-    cp_async_commit();
+    if constexpr (!NATIVE70) {
+        load_tile(0, 0);
+        cp_async_commit();
+    }
     for (int ti = 0; ti < ntiles; ++ti) {
-        const int buf = ti & 1;
-        if (ti + 1 < ntiles) {
+        const int buf = NATIVE70 ? 0 : ti & 1;
+        if constexpr (NATIVE70) {
+            load_tile(ti, 0);
+            cp_async_commit();
+            cp_async_wait<0>();
+        } else if (ti + 1 < ntiles) {
             load_tile(ti + 1, buf ^ 1);
             cp_async_commit();
             cp_async_wait<1>();
@@ -558,9 +596,41 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
         }
         __syncthreads();
         const int base = ti * DT;
-        // scores: this warp's 8 cells
-        float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        {
+        if constexpr (NATIVE70) {
+            // Four warps split the 256 dimensions; each quad-pair owns eight cells.
+            const int group = warp & 3, cell = (warp >> 2) * 32 + qp * 8 + jj;
+            float sc[RB][8] = {};
+#pragma unroll
+            for (int ks = 0; ks < 16; ++ks) {
+                const int d = group * 64 + ks * 4;
+                const float scale = __half2float(__ushort_as_half(sm.ks[buf][cell][group]));
+                const unsigned char* k = &sm.k[buf][cell][d];
+                const uint32_t b0 = pack_h2((float) (int8_t) k[0] * scale, (float) (int8_t) k[1] * scale);
+                const uint32_t b1 = pack_h2((float) (int8_t) k[2] * scale, (float) (int8_t) k[3] * scale);
+#pragma unroll
+                for (int rb = 0; rb < RB; ++rb) {
+                    const uint2 qa70 = *reinterpret_cast<const uint2*>(&q70[rb * 8 + jj][d]);
+                    draft_mma884(sc[rb], qa70.x, qa70.y, b0, b1);
+                }
+            }
+#pragma unroll
+            for (int rb = 0; rb < RB; ++rb)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int row = rb * 8 + basalt::kernels::mma884_c_row(lane, i);
+                    const int col = (warp >> 2) * 32 + qp * 8 + basalt::kernels::mma884_c_col(lane, i);
+                    part70[group][row][col] = sc[rb][i];
+                }
+            __syncthreads();
+            for (int i = t; i < G * DT; i += DTHREADS) {
+                const int row = i / DT, col = i % DT;
+                const bool valid = base + col < n_here && sm.row[base + col] >= 0;
+                const float sum = ((part70[0][row][col] + part70[1][row][col]) +
+                                   part70[2][row][col]) + part70[3][row][col];
+                sm.s[row][col] = valid ? sum * a.scale : -FLT_MAX;
+            }
+        } else {
+            float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             const int cell = 8 * warp + g8;
             const unsigned char* kr = sm.k[buf][cell];
 #pragma unroll
@@ -572,13 +642,13 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
                 const uint32_t b1 = pack_h2((float) (int8_t) (w1 & 0xff) * scl, (float) (int8_t) (w1 >> 8) * scl);
                 mma_16816(sc, qa[s], b0, b1);
             }
-        }
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const int row = g8 + ((e >> 1) << 3), col = 8 * warp + 2 * c4 + (e & 1);
-            if (row < G) {
-                const bool valid = base + col < n_here && sm.row[base + col] >= 0;
-                sm.s[row][col] = valid ? sc[e] * a.scale : -FLT_MAX;
+            for (int e = 0; e < 4; ++e) {
+                const int row = g8 + ((e >> 1) << 3), col = 8 * warp + 2 * c4 + (e & 1);
+                if (row < G) {
+                    const bool valid = base + col < n_here && sm.row[base + col] >= 0;
+                    sm.s[row][col] = valid ? sc[e] * a.scale : -FLT_MAX;
+                }
             }
         }
         __syncthreads();
@@ -600,30 +670,56 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
             if (lane == 0) sm.alpha[h] = alpha;
         }
         __syncthreads();
-        const float alA = sm.alpha[g8], alB = g8 + 8 < G ? sm.alpha[g8 + 8] : 1.0f;
+        if constexpr (NATIVE70) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            o[nt][0] *= alA; o[nt][1] *= alA; o[nt][2] *= alB; o[nt][3] *= alB;
-        }
-        // P . V: this warp's 64 dimensions, 4 k-steps of 16 cells
+            for (int rb = 0; rb < RB; ++rb)
 #pragma unroll
-        for (int ks = 0; ks < DT / 16; ++ks) {
-            uint32_t pa[4];
-            pa[0] = *reinterpret_cast<const uint32_t*>(&sm.p[g8][16 * ks + 2 * c4]);
-            pa[1] = *reinterpret_cast<const uint32_t*>(&sm.p[g8 + 8][16 * ks + 2 * c4]);
-            pa[2] = *reinterpret_cast<const uint32_t*>(&sm.p[g8][16 * ks + 2 * c4 + 8]);
-            pa[3] = *reinterpret_cast<const uint32_t*>(&sm.p[g8 + 8][16 * ks + 2 * c4 + 8]);
-            const int ca = 16 * ks + 2 * c4;
-            const float vs0 = __half2float(__ushort_as_half(sm.vs[buf][ca][warp >> 1])),
-                        vs1 = __half2float(__ushort_as_half(sm.vs[buf][ca + 1][warp >> 1])),
-                        vs2 = __half2float(__ushort_as_half(sm.vs[buf][ca + 8][warp >> 1])),
-                        vs3 = __half2float(__ushort_as_half(sm.vs[buf][ca + 9][warp >> 1]));
+                for (int i = 0; i < 8; ++i) {
+                    const int row = rb * 8 + basalt::kernels::mma884_c_row(lane, i);
+                    o70[rb][i] *= row < G ? sm.alpha[row] : 1.0f;
+                }
+            // Each quad-pair owns eight output dimensions.
+#pragma unroll
+            for (int ks = 0; ks < DT / 4; ++ks) {
+                const int c = 4 * ks, dim = warp * 32 + qp * 8 + jj;
+                float v[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float scale = __half2float(__ushort_as_half(sm.vs[buf][c + j][warp >> 1]));
+                    v[j] = (float) (int8_t) sm.v[buf][c + j][dim] * scale;
+                }
+                const uint32_t b0 = pack_h2(v[0], v[1]), b1 = pack_h2(v[2], v[3]);
+#pragma unroll
+                for (int rb = 0; rb < RB; ++rb) {
+                    const uint2 p = *reinterpret_cast<const uint2*>(&sm.p[rb * 8 + jj][c]);
+                    draft_mma884(o70[rb], p.x, p.y, b0, b1);
+                }
+            }
+        } else {
+            const float alA = sm.alpha[g8], alB = g8 + 8 < G ? sm.alpha[g8 + 8] : 1.0f;
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
-                const int dim = 32 * warp + 8 * nt + g8;
-                const float v0 = (float) (int8_t) sm.v[buf][ca][dim] * vs0, v1 = (float) (int8_t) sm.v[buf][ca + 1][dim] * vs1,
-                            v2 = (float) (int8_t) sm.v[buf][ca + 8][dim] * vs2, v3 = (float) (int8_t) sm.v[buf][ca + 9][dim] * vs3;
-                mma_16816(o[nt], pa, pack_h2(v0, v1), pack_h2(v2, v3));
+                o[nt][0] *= alA; o[nt][1] *= alA; o[nt][2] *= alB; o[nt][3] *= alB;
+            }
+#pragma unroll
+            for (int ks = 0; ks < DT / 16; ++ks) {
+                uint32_t pa[4];
+                pa[0] = *reinterpret_cast<const uint32_t*>(&sm.p[g8][16 * ks + 2 * c4]);
+                pa[1] = *reinterpret_cast<const uint32_t*>(&sm.p[g8 + 8][16 * ks + 2 * c4]);
+                pa[2] = *reinterpret_cast<const uint32_t*>(&sm.p[g8][16 * ks + 2 * c4 + 8]);
+                pa[3] = *reinterpret_cast<const uint32_t*>(&sm.p[g8 + 8][16 * ks + 2 * c4 + 8]);
+                const int ca = 16 * ks + 2 * c4;
+                const float vs0 = __half2float(__ushort_as_half(sm.vs[buf][ca][warp >> 1])),
+                            vs1 = __half2float(__ushort_as_half(sm.vs[buf][ca + 1][warp >> 1])),
+                            vs2 = __half2float(__ushort_as_half(sm.vs[buf][ca + 8][warp >> 1])),
+                            vs3 = __half2float(__ushort_as_half(sm.vs[buf][ca + 9][warp >> 1]));
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int dim = 32 * warp + 8 * nt + g8;
+                    const float v0 = (float) (int8_t) sm.v[buf][ca][dim] * vs0, v1 = (float) (int8_t) sm.v[buf][ca + 1][dim] * vs1,
+                                v2 = (float) (int8_t) sm.v[buf][ca + 8][dim] * vs2, v3 = (float) (int8_t) sm.v[buf][ca + 9][dim] * vs3;
+                    mma_16816(o[nt], pa, pack_h2(v0, v1), pack_h2(v2, v3));
+                }
             }
         }
         __syncthreads();
@@ -637,12 +733,23 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
             }
         }
     }
+    if constexpr (NATIVE70) {
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-        const int dim = 32 * warp + 8 * nt + 2 * c4;
-        *reinterpret_cast<float2*>(&part_acc[((size_t) slot * G + g8) * HD + dim]) = make_float2(o[nt][0], o[nt][1]);
-        if (g8 + 8 < G)
-            *reinterpret_cast<float2*>(&part_acc[((size_t) slot * G + g8 + 8) * HD + dim]) = make_float2(o[nt][2], o[nt][3]);
+        for (int rb = 0; rb < RB; ++rb)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = rb * 8 + basalt::kernels::mma884_c_row(lane, i);
+                const int dim = warp * 32 + qp * 8 + basalt::kernels::mma884_c_col(lane, i);
+                if (row < G) part_acc[((size_t) slot * G + row) * HD + dim] = o70[rb][i];
+            }
+    } else {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int dim = 32 * warp + 8 * nt + 2 * c4;
+            *reinterpret_cast<float2*>(&part_acc[((size_t) slot * G + g8) * HD + dim]) = make_float2(o[nt][0], o[nt][1]);
+            if (g8 + 8 < G)
+                *reinterpret_cast<float2*>(&part_acc[((size_t) slot * G + g8 + 8) * HD + dim]) = make_float2(o[nt][2], o[nt][3]);
+        }
     }
 }
 
@@ -764,6 +871,31 @@ template <int KIND> void opt_in_merge(void (*kernel)(AttnArgs), size_t bytes) {
         }
     }
 }
+// (Lapilli, V100) Allow A/B measurements against the fallback draft path.
+bool draft_volta_enabled() {
+    static const bool enabled = [] {
+        const char* e = std::getenv("BASALT_DRAFT_V70");
+        return e == nullptr || e[0] != '0';
+    }();
+    if (!enabled) return false;
+    static std::atomic<int> cc[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        return false;
+    }
+    int c = cc[dev].load(std::memory_order_acquire);
+    if (c == 0) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            return false;
+        }
+        c = 10 * major + minor;
+        cc[dev].store(c, std::memory_order_release);
+    }
+    return c >= 70 && c < 75;
+}
+
 
 }  // namespace
 
@@ -804,16 +936,16 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     } else if (mode == 1 && n_q == 1 && cap >= 8192) {   // the draft layer's wide window (verify's cap is a few thousand cells)
         a.chunk = 0;
         a.n_chunks = max_draft_chunks(cap);
-        constexpr size_t bytes = sizeof(DSmem);
-        static std::atomic<bool> done[64];
-        const int dev = opt_in_device("draft_attn");
-        if (!done[dev].load(std::memory_order_acquire)) {
-            opt_in_check(cudaFuncSetAttribute(draft_attn_chunk, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes),
-                         "draft_attn");
-            cudaFuncSetAttribute(draft_attn_chunk, cudaFuncAttributePreferredSharedMemoryCarveout, 100);   // a hint
-            done[dev].store(true, std::memory_order_release);
+        const dim3 draft_grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, 1u);
+        if (draft_volta_enabled()) {   // (Lapilli, V100)
+            constexpr size_t bytes = sizeof(DSmem);
+            opt_in<10>(draft_attn_chunk<true>, bytes);
+            launch_pdl(draft_attn_chunk<true>, draft_grid, dim3(DTHREADS), bytes, st, a);
+        } else {
+            constexpr size_t bytes = sizeof(DSmem);
+            opt_in<11>(draft_attn_chunk<false>, bytes);
+            launch_pdl(draft_attn_chunk<false>, draft_grid, dim3(DTHREADS), bytes, st, a);
         }
-        launch_pdl(draft_attn_chunk, dim3((unsigned) a.n_chunks, (unsigned) s.n_head_kv, 1u), dim3(DTHREADS), bytes, st, a);
     } else if (mode == 1) {
         constexpr size_t bytes = sizeof(ChunkSmem<1>);
         opt_in<1>(attn_chunk_v2<1, false>, bytes);

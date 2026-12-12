@@ -498,6 +498,9 @@ def checked_sampling(req: dict) -> None:
         value = req.get(key)
         if value is not None and not ok(value):
             raise ValueError(f"{key}: expected {expected}, not {value!r}")
+    pr = req.get("priority")
+    if pr is not None and not (_whole(pr) and -2 ** 31 <= pr < 2 ** 31):
+        raise ValueError(f"priority: expected an integer (lower runs first, default 0), not {pr!r}")
     rd = req.get("relaxed_drafting")
     if rd is not None and rd is not False and not (_num(rd) and 0 <= rd <= 1):
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")

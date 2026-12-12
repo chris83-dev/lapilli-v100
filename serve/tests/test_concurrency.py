@@ -322,6 +322,25 @@ class Admission(unittest.TestCase):
         self.assertEqual([q.may_go(w) for w in rest], [False, False, False])
         self.assertTrue(q.may_go(head))
 
+    def test_a_lower_priority_value_goes_first(self):
+        q = AdmissionQueue()
+        old, urgent, later = q.join(), q.join(-5), q.join(-5)
+        self.assertEqual([q.may_go(w) for w in (old, urgent, later)], [False, True, False])
+        q.leave(urgent)
+        self.assertEqual([q.may_go(w) for w in (old, later)], [False, True])
+        q.leave(later)
+        self.assertTrue(q.may_go(old))
+
+    def test_the_room_line_follows_priority(self):
+        q = AdmissionQueue()
+        old, urgent = q.arrive(), q.arrive(-1)
+        q.room_refused(old, 0)
+        self.assertFalse(q.room_may_ask(urgent, 0, False) and q.room[0] is old)
+        self.assertIs(q.room[0], urgent)
+        self.assertFalse(q.room_may_ask(old, 1, False))
+        q.room_leave(urgent)
+        self.assertTrue(q.room_may_ask(old, 1, False))
+
 
 class MaxRunningOption(unittest.TestCase):
     def parse(self, *argv):

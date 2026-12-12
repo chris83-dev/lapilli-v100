@@ -209,6 +209,13 @@ def request_err(err: str, shown: str | None = None) -> ValueError:
     return (ValueError if message.startswith(REQUEST_ERRS) else EngineError)(message if shown is None else shown)
 
 
+def request_priority(sampling) -> int:
+    """A request's scheduling priority (vLLM's field: a lower value runs first; default 0). The handler refused a
+    value that is not an integer (config.checked_sampling)."""
+    v = (sampling or {}).get("priority") if isinstance(sampling, dict) else None
+    return 0 if v is None else int(v)
+
+
 class ProcessEngine:
     """The resident engine process. Per-request sampling goes as `k=v` keys between max_new and the ids;
     an absent or zero temperature is greedy and not forwarded."""
@@ -453,6 +460,7 @@ class ProcessEngine:
         self.slot_order = list(range(self.batch))
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
+        self.slot_prio = [0] * self.batch                # the priority of the request running in each busy slot
         # tokens each slot holds (the engine's count, kept up to date as requests end), when it was last used, and a
         # count of its changes: what a prompt's held prefix said of the slot is stale once the slot changed
         self.slot_held: list[int] = [0] * self.batch
@@ -471,7 +479,7 @@ class ProcessEngine:
         if "ctl" not in self.__dict__:
             self.waiting = 0                            # requests waiting for ctl
             self.admitting = 0
-            self.wait_lens: list[list[int]] = []        # their prompt lengths
+            self.wait_lens: list[list[int]] = []        # their [prompt length, priority]
             self.ctl_epoch = 0                          # times ctl was taken
             self.ctl = threading.Lock()                 # one admission or solo request at a time
             self.admission = AdmissionQueue()           # requests waiting for a free slot
@@ -1366,12 +1374,26 @@ class ProcessEngine:
 
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
-    YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
+    YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one (a higher-priority one: always)
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
+    @staticmethod
+    def _ahead(e: list, plen: int, prio: int) -> bool:
+        """Whether the waiter `e` ([prompt length, priority]) goes before a request of `plen` tokens at `prio`: a lower
+        priority value, or the same one and under half the length."""
+        return e[1] < prio or (e[1] == prio and e[0] * 2 <= plen)
+
+    def _outranked(self, prio: int) -> bool:
+        """A request of a lower priority value runs in a slot (caller holds slot_cv)."""
+        busy, prios = self.slot_busy, getattr(self, "slot_prio", None) or ()
+        return any(b and p < prio for b, p in zip(busy, prios))
+
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, priority: int | None = None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: let requests
-        already waiting go first."""
-        entry = [plen]
+        already waiting go first. `priority` (a request's; lower first): it also waits while a request of a lower
+        value runs in a slot, so a prompt read of its own does not hold that request's windows back. None (a short
+        command such as an image encode): the default priority's place, without that wait."""
+        prio = 0 if priority is None else priority
+        entry = [plen, prio]
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -1384,10 +1406,13 @@ class ProcessEngine:
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    if turn and priority is not None and self._outranked(prio):
+                        turn = False
                 if turn and self.ctl.acquire(timeout=0.5):
-                    # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
+                    # a higher-priority or much shorter waiting request goes first: a decoder asking again is not held
+                    # behind long reads
                     with self.slot_cv:
-                        shorter = any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
+                        shorter = any(e is not entry and self._ahead(e, plen, prio) for e in self.wait_lens)
                     if self.alive() and not shorter:
                         acquired = True
                         break
@@ -1433,12 +1458,24 @@ class ProcessEngine:
                     and getattr(self, "admitting", 0) == 0 and len(self.admission) == 0
                     and not getattr(self.admission, "room", None))
 
-    def _shorter_waiting(self, plen: int, free: int = 1) -> bool:
-        """A waiting prompt under half this length is worth giving way to, when `free` slots are free (the one it
-        will run in, and the one the read waits in if it holds none yet)."""
+    def _give_way(self, plen: int, free: int = 1, prio: int = 0) -> str | None:
+        """Why a prompt read of `plen` tokens at `prio` should give way: "priority" when a request of a lower priority
+        value waits and `free` slots are free (the one it will run in, and the one the read waits in if it holds none
+        yet), or runs in a slot (its windows wait while the read holds the card); "shorter" when a waiting prompt of the
+        same priority is under half this length and `free` slots are free; else None."""
         with self.slot_cv:
-            return (sum(1 for b in self.slot_busy if not b) >= free and
-                    any(e[0] * 2 <= plen for e in self.wait_lens))
+            room = sum(1 for b in self.slot_busy if not b) >= free
+            if (room and any(e[1] < prio for e in self.wait_lens)) or self._outranked(prio):
+                return "priority"
+            if room and any(e[1] == prio and e[0] * 2 <= plen for e in self.wait_lens):
+                return "shorter"
+            return None
+
+    def _may_give_way(self, plen: int, yields: int, free: int = 1, prio: int = 0) -> str | None:
+        """_give_way's reason when the read may still give way for it: for a shorter request at most YIELDS_MAX
+        times, for a higher-priority one always."""
+        why = self._give_way(plen, free, prio)
+        return why if why == "priority" or (why == "shorter" and yields < self.YIELDS_MAX) else None
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
                          pin_session=False):
@@ -1469,6 +1506,7 @@ class ProcessEngine:
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                           pin_session=False):
         keys = self.sampling_keys(sampling or {}) + head_key(ids)
+        prio = request_priority(sampling)
         out: list[int] = []
         pending: list[int] = []
         left = int(max_new)
@@ -1504,7 +1542,7 @@ class ProcessEngine:
 
         def note(slot: int) -> None:     # the slot now holds a start of the prompt: its own run's tokens
             meet[slot], epoch[slot] = self.slot_held[slot], self.slot_epoch[slot]
-        ok = yield from self._take_control(cancel, size())
+        ok = yield from self._take_control(cancel, size(), priority=prio)
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
@@ -1512,8 +1550,9 @@ class ProcessEngine:
         solo_slot, run0, run_size, ctl_epoch = None, 0, 0, 0
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
-        place = self.admission.arrive()   # this request's place in the line for KV room
+        place = self.admission.arrive(prio)   # this request's place in the line for KV room
         yields, solo_again = 0, 0
+        prio_yield = False        # the last BYIELD was for a higher-priority request (not counted in `yields`)
         carry = [0, 0, 0]         # draft counts (accepted, offered) and windows of the runs before the current one
         first, last0 = [], self.last   # reused prefix of the first run; `last` before this request's first DONE
         self.read_ms = 0.0             # the prompt-read time of every run this request makes
@@ -1521,7 +1560,7 @@ class ProcessEngine:
             attach()
             while True:   # loops when a request alone in a slot returns to solo
                 if not holding:
-                    ok = yield from self._take_control(cancel, size())
+                    ok = yield from self._take_control(cancel, size(), priority=prio)
                     if not ok:
                         return
                     holding, born = True, self.gen
@@ -1542,7 +1581,7 @@ class ProcessEngine:
                             alone = False
                         else:
                             self.slot_busy[solo_slot] = True
-                            self.claim_slot(solo_slot, session)
+                            self.claim_slot(solo_slot, session, prio)
                             reserved, reserved_gen = solo_slot, self.gen
                 if alone and left > 1:
                     if solo_slot is not None:
@@ -1557,9 +1596,9 @@ class ProcessEngine:
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
-                    def others():       # a request waiting moves this one into a slot, if one can ever hold it
-                        with self.slot_cv:
-                            return self.waiting > 0
+                    def others():       # a request waiting moves this one into a slot, if one can ever hold it; one of
+                        with self.slot_cv:      # a higher priority value would wait for this one anyway
+                            return any(e[1] <= prio for e in self.wait_lens)
                     for x in self._control(cancel, pending.append, stop_when=others, stop_soon=stop_soon,
                                            prompt_len=size()):
                         while pending:
@@ -1567,18 +1606,19 @@ class ProcessEngine:
                             out.append(t)
                             yield t
                         if x is None:                       # heartbeat
-                            if (not yield_sent and not out and can_yield() and yields < self.YIELDS_MAX and
-                                    self._shorter_waiting(size(), 2 if solo_slot is None else 1)):
+                            why = None if yield_sent or out or not can_yield() else \
+                                self._may_give_way(size(), yields, 2 if solo_slot is None else 1, prio)
+                            if why:
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
                                         reserved = self.pick_slot(meets(), size(), session, pin_session)
                                         if reserved is not None:
                                             self.slot_busy[reserved] = True
-                                            self.claim_slot(reserved, session)
+                                            self.claim_slot(reserved, session, prio)
                                             reserved_gen = self.gen
                                 if reserved is not None:    # (a solo run in a slot parks its read in that slot)
                                     self._send(f"BYIELD {reserved}")
-                                    yield_sent = True
+                                    yield_sent, prio_yield = True, why == "priority"
                             yield None
                     phase = "none"                          # DONE was read
                     self._note_first_reused(first, last0)
@@ -1622,7 +1662,7 @@ class ProcessEngine:
                                     # a request not yet entitled to ask for room holds no place in the slot line
                                     if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
                                         if ticket is None:
-                                            ticket = self.admission.join()
+                                            ticket = self.admission.join(prio)
                                     elif ticket is not None:
                                         self.admission.leave(ticket)
                                         ticket = None
@@ -1631,7 +1671,7 @@ class ProcessEngine:
                                     if (ticket is not None and slot is not None
                                             and self.admission.may_go(ticket)):
                                         self.slot_busy[slot] = True
-                                        self.claim_slot(slot, session)
+                                        self.claim_slot(slot, session, prio)
                                         slot_gen = self.gen
                                         self.admission.leave(ticket)
                                         ticket = None
@@ -1650,14 +1690,14 @@ class ProcessEngine:
                                         return
                             if refresh:
                                 if not holding:
-                                    ok = yield from self._take_control(cancel, size())
+                                    ok = yield from self._take_control(cancel, size(), priority=prio)
                                     if not ok:
                                         return
                                     holding, born = True, self.gen
                                 attach()
                                 continue
                         if not holding:                         # waited for the slot: take the control lines again
-                            ok = yield from self._take_control(cancel, size())
+                            ok = yield from self._take_control(cancel, size(), priority=prio)
                             if not ok:
                                 return
                             holding, born = True, self.gen
@@ -1670,12 +1710,13 @@ class ProcessEngine:
                             self._hold(slot, self._yielded[1])
                             note(slot)
                             self._yielded = None
-                            yields += 1
+                            yields += 0 if prio_yield else 1
+                            prio_yield = False
                             self._release_control()
                             holding = False
                             with self.slot_cv:
                                 ctl_epoch = self.ctl_epoch
-                            ok = yield from self._take_control(cancel, size(), after_epoch=ctl_epoch)
+                            ok = yield from self._take_control(cancel, size(), after_epoch=ctl_epoch, priority=prio)
                             if not ok:
                                 return
                             holding, born = True, self.gen
@@ -1705,12 +1746,12 @@ class ProcessEngine:
                         self._ctl_erred = False
                         asked = False
 
-                        def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
-                            nonlocal asked
-                            if (not asked and can_yield() and yields < self.YIELDS_MAX and
-                                    self._shorter_waiting(size())):
+                        def ask_yield():    # a shorter or higher-priority request: the read gives way at its next chunk boundary
+                            nonlocal asked, prio_yield
+                            why = None if asked or not can_yield() else self._may_give_way(size(), yields, 1, prio)
+                            if why:
                                 self._send(f"BYIELD {slot}")
-                                asked = True
+                                asked, prio_yield = True, why == "priority"
                         for x in self._control(cancel, pending.append, idle=ask_yield, prompt_len=size()):
                             while pending:
                                 t = pending.pop(0)
@@ -2018,10 +2059,14 @@ class ProcessEngine:
             return best(unowned)
         return best(mine or free)
 
-    def claim_slot(self, slot: int, session: str | None) -> None:
+    def claim_slot(self, slot: int, session: str | None, priority: int = 0) -> None:
         """Bind `slot` to `session` (caller holds slot_cv), dropping whoever held it: one slot, one owner.  A session
-        keeps every slot it took: its agents' conversations may run in several at once."""
+        keeps every slot it took: its agents' conversations may run in several at once.  `priority`: the request's,
+        while it runs in the slot."""
         self.slot_thread[slot] = threading.get_ident()
+        prios = getattr(self, "slot_prio", None)
+        if prios is not None and slot < len(prios):
+            prios[slot] = priority
         if session is None:
             return
         self.slot_owner[slot] = session

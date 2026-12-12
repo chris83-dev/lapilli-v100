@@ -27,8 +27,9 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   and keeps lazy loading.
 - **Admission by pages.** A request is admitted when the pool backs its whole prompt and first window (`admit_room`, vLLM's
   full-prompt check); otherwise it waits (`BWAIT`), as does one whose prompt read finds no room beside the running slots (a
-  refused chunk: its prompt workspaces). The server's lines are first come, first served (vLLM's FCFS): once a
-  request waits for room only the oldest asks again, and no request passes an older one for a slot. Idle conversations
+  refused chunk: its prompt workspaces). The server's lines go by request `priority`, then first come (vLLM's priority
+  policy, its FCFS when every request has the default): once a request waits for room only the first in line asks again, and no
+  request passes an older one of the same priority for a slot. Idle conversations
   leave VRAM for it first, to RAM or disk.
 - **Swap preemption.** When the pool cannot back a running slot's next window, the newest running slot is preempted: its
   cells (`save_cells`) and its running state (`running_state`) go to RAM and its pages back. A request longer than every
@@ -48,9 +49,11 @@ newest-first preemption with preempted requests resuming before new ones) with t
   canonical prompt grid and row-invariant kernels. vLLM's batch-shape-dependent kernels give no such guarantee.
 - **Single-stream full context.** The pool always holds one conversation of `--max-context`; slots are only made beside it,
   and their memory gives way to a request the pool cannot otherwise hold (preemption), never the reverse.
-- **Skip-ahead.** A long prompt read gives way at its next chunk boundary to a much shorter waiting request (`BYIELD`), so a
-  client's next short turn does not wait for another client's whole read; vLLM's running partial prefill takes the whole
-  leftover budget. The server and the shared engine do it for every model alike.
+- **Skip-ahead.** A long prompt read gives way at its next chunk boundary to a much shorter waiting request of the same
+  priority (`BYIELD`, a bounded number of times), so a client's next short turn does not wait for another client's whole read;
+  vLLM's running partial prefill takes the whole leftover budget. A read also gives way, without a bound, to a waiting or
+  running request of a lower priority value, and a read does not start while one runs: a read holds the card, so the
+  higher-priority request's windows would wait for its chunks. The server and the shared engine do it for every model alike.
 
 Swap preemption stands in for vLLM's recompute: the tokens are the same and nothing is read again.
 

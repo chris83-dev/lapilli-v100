@@ -1,0 +1,35 @@
+{
+  "submitter": "igorxp5",
+  "date": "2026-12-11",
+  "commit": "c9618b442e",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "Tesla V100-PCIE-32GB",
+      "vram_gib": 32,
+      "power_w": 250,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 11.5
+    }
+  ],
+  "ram_gib": 108,
+  "cpu": "Intel Xeon CPU E5-2660 v2, 20 cores",
+  "ram_gbps": 81.2,
+  "os": "Linux",
+  "quant": "IQ2_S",
+  "kv": "int8",
+  "prefill_16k_tps": 1049.5,
+  "prefill_64k_tps": 1081.1,
+  "decode_tps": 132.6,
+  "decode_conv_tps": 90.8,
+  "decode_struct_tps": 158.7,
+  "decode_prose_tps": 81.4,
+  "accept_conv_pct": 65.2,
+  "accept_struct_pct": 96.6,
+  "accept_prose_pct": 61.3,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.6,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

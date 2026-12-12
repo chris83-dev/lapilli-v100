@@ -2,7 +2,8 @@
 
 Reported by **igorxp5** in November 2026, on the machine that runs this fork's development server. It is the first run
 of Lapilli on a **CPU with no AVX2**, and the reason this branch exists: before its AVX1 kernels the engine refused to
-start on this CPU, whatever the card.
+start on this CPU, whatever the card. A retest on v0.12, with these rows in the engine, is in
+[one-v100-avx-only-v0.12.md](one-v100-avx-only-v0.12.md).
 
 ## The machine
 
@@ -112,8 +113,8 @@ no AVX2 `vpgather` or `vpdpbusd` to lean on.
 | Decode, conversation / structured / prose | 97.5 / 159.4 / 83.6 tokens/s |
 | Draft acceptance, conversation / structured / prose | 70.7% / 94.1% / 65.4% |
 
-The row is in [benchmarks.json](benchmarks.json), with the hardware the bench measured before the engine started:
-20 cores, RAM read 81.3 GB/s, PCIe 3.0 x16, 11.2 GB/s host-to-device.
+The row is in [its run file](runs/qwen3.8-flash-next/187573a98421.json), with the hardware the bench measured before
+the engine started: 20 cores, RAM read 81.3 GB/s, PCIe 3.0 x16, 11.2 GB/s host-to-device.
 
 The memory side of that is lopsided, and it sits on the path this tier uses. The 112 GB are not spread evenly over the
 two sockets: node 0 has three of its four channels filled (48 GB) and node 1 all four (64 GB), so one node reads with

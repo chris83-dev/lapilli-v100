@@ -394,8 +394,9 @@ class ParallelService(unittest.TestCase):
         if getattr(self, "tmp", None):
             self.tmp.cleanup()
 
-    def chat(self, text, max_tokens=64):
-        body = {"model": "basalt", "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "reasoning_effort": "none"}
+    def chat(self, text, max_tokens=64, **extra):
+        body = {"model": "basalt", "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "reasoning_effort": "none",
+                **extra}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=60) as r:
@@ -661,6 +662,79 @@ class ParallelService(unittest.TestCase):
         res = self.race("long " * 600, "lung " * 600)
         self.assertEqual(sorted(r[0] for r in res.values()), ["ok, done."] * 2)
         self.assertFalse(any(x.startswith("YIELD ") for x in self.log.read_text().splitlines()))
+
+    def test_a_higher_priority_request_of_the_same_length_goes_first(self):
+        """Two prompts of about the same length: the read gives way to the later one when it has the lower priority
+        value, and that one ends first."""
+        self.start(2)
+        res = {}
+
+        def go(t, **extra):
+            t0 = time.time()
+            r = self.chat(t, **extra)
+            res[t] = (r["choices"][0]["message"]["content"], time.time() - t0, time.time())
+        a = threading.Thread(target=go, args=("long " * 600,))
+        a.start()
+        time.sleep(0.15)
+        go("lung " * 600, priority=-1)
+        a.join(30)
+        self.assertEqual(sorted(r[0] for r in res.values()), ["ok, done."] * 2)
+        self.assertLess(res["lung " * 600][2], res["long " * 600][2], res)
+        self.assertTrue(any(x.startswith("YIELD ") for x in self.log.read_text().splitlines()))
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_a_lower_priority_request_does_not_pass_a_higher_one(self):
+        """A much shorter request of a higher priority value does not make a read of a lower one give way."""
+        self.start(2)
+        res = {}
+
+        def go(t, **extra):
+            r = self.chat(t, **extra)
+            res[t] = (r["choices"][0]["message"]["content"], time.time())
+        a = threading.Thread(target=go, args=("long " * 600,), kwargs={"priority": -2})
+        a.start()
+        time.sleep(0.15)
+        go("short", priority=3)
+        a.join(30)
+        self.assertEqual(sorted(r[0] for r in res.values()), ["ok, done."] * 2)
+        self.assertFalse(any(x.startswith("YIELD ") for x in self.log.read_text().splitlines()))
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_higher_priority_requests_are_not_bounded_by_yields_max(self):
+        """Higher-priority requests keep arriving: the read gives way to each, past YIELDS_MAX, then runs to the end."""
+        self.start(3, nopp=True)
+        long_q = "long " * 700
+        out, errors = {}, []
+
+        def go(t, n=64, **extra):
+            try:
+                out[t] = self.chat(t, max_tokens=n, **extra)["choices"][0]["message"]["content"]
+            except Exception as e:   # noqa: BLE001 - reported below
+                errors.append(e)
+        a = threading.Thread(target=go, args=(long_q,))
+        a.start()
+        shorts = []
+        for i in range(5):
+            time.sleep(0.3)
+            t = threading.Thread(target=go, args=(f"short {i}",), kwargs={"priority": -1})
+            t.start()
+            t.join(30)
+            shorts.append(t)
+        a.join(60)
+        self.assertEqual(errors, [])
+        self.assertEqual(out[long_q], "ok, done.")
+        self.assertEqual([out[f"short {i}"] for i in range(5)], ["ok, done."] * 5)
+        yields = [x for x in self.log.read_text().splitlines() if x.startswith("YIELD ")]
+        self.assertGreater(len(yields), ProcessEngine.YIELDS_MAX, yields)
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_a_priority_that_is_not_an_integer_is_a_400(self):
+        self.start(2)
+        for bad in ("high", 1.5, True, 2 ** 40):
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                self.chat("hello", priority=bad)
+            self.assertEqual(cm.exception.code, 400, bad)
+        self.assertEqual(self.chat("hello", priority=-7)["choices"][0]["message"]["content"], "ok, done.")
 
     def test_left_alone_it_goes_back_to_the_solo_path(self):
         """A request left alone in a slot returns to the solo path (needs INFO slot_cache=1)."""
@@ -1393,7 +1467,7 @@ class RestartRaces(unittest.TestCase):
 
         calls = [0]
 
-        def fake_take_control(cancel, prompt_size, after_epoch=None):
+        def fake_take_control(cancel, prompt_size, after_epoch=None, priority=None):
             calls[0] += 1
             if calls[0] == 2:
                 # engine restarts to gen 2 while waiting for control; another request claims slot 0 on gen 2
@@ -1472,7 +1546,7 @@ class RestartRaces(unittest.TestCase):
             meet_calls[0] += 1
             return [0, 0] if meet_calls[0] == 1 else [0, 50]
 
-        def fake_take_control(cancel, prompt_size, after_epoch=None):
+        def fake_take_control(cancel, prompt_size, after_epoch=None, priority=None):
             e.ctl.acquire()
             if False:
                 yield None
@@ -1873,7 +1947,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
         e.eos_ids = lambda: set()
         e._meet = lambda handle, born: [0, 0]
 
-        def fake_take_control(cancel, prompt_size, after_epoch=None):
+        def fake_take_control(cancel, prompt_size, after_epoch=None, priority=None):
             e.ctl.acquire()
             if False:
                 yield None

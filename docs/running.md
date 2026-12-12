@@ -11,13 +11,19 @@ show the load: `load.percent` and `load.gib`, the GiB placed so far in one figur
 
 Every model of several slots makes them from its KV pool and serves several requests at once with no setting, vLLM-style: it makes up to its most slots (64)
 while the pool still holds one conversation of the whole `--max-context`, on one card or several alike, and admits a request when the
-pool backs its prompt. `--max-running N` caps the requests that run at once (vLLM's `max_num_seqs`); further requests wait in arrival
-order. One long agent session can hold most of the pool while short requests run beside it, and a
+pool backs its prompt. `--max-running N` caps the requests that run at once (vLLM's `max_num_seqs`); further requests wait by `priority`, then in
+arrival order. One long agent session can hold most of the pool while short requests run beside it, and a
 lone request reaches the whole context as a single slot does; the start log's `KV pool` line states the pool's size and the positions
 it holds. When the pool runs short, idle conversations move to the conversation cache first (the longest idle first), then a new request
 waits for a running one to end, and a running slot that cannot grow is preempted (its cells go to RAM and come back as they were).
 `--no-kv-pool` (config `"kv-pool": false`) gives each of `--max-running` slots (2 or more) its own KV for the whole `--max-context`,
 fixed at start: no slot waits for room or parks, at N times the KV.
+
+A request's `priority` (an integer, vLLM's field: a lower value goes first, default 0) orders the waiting requests and the prompt
+reads, which hold the card one at a time. A read gives way at its next chunk boundary to a waiting request of a lower value, and
+a request does not start its read while one of a lower value runs, so that request's windows do not wait behind a long read.
+Requests of the same priority keep arrival order and the skip-ahead for much shorter prompts. A running request is not preempted
+for priority. A value that is not an integer is a 400.
 
 GLM and ERNIE run one slot and take no slot flag. Every slot can reach the whole `--max-context`; a request longer than that is refused
 with a 400 that names the length.

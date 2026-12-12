@@ -9,6 +9,7 @@ from pathlib import Path
 
 from serve.config import build_parser, model_settings
 from serve.engine.mock import MockEngine
+from serve.engine.process import ProcessEngine
 from serve.engine.slots import AdmissionQueue
 from serve.frontend import ChatTemplate
 from serve.handler import serve
@@ -322,6 +323,25 @@ class Admission(unittest.TestCase):
         self.assertEqual([q.may_go(w) for w in rest], [False, False, False])
         self.assertTrue(q.may_go(head))
 
+    def test_a_lower_priority_value_goes_first(self):
+        q = AdmissionQueue()
+        old, urgent, later = q.join(), q.join(-5), q.join(-5)
+        self.assertEqual([q.may_go(w) for w in (old, urgent, later)], [False, True, False])
+        q.leave(urgent)
+        self.assertEqual([q.may_go(w) for w in (old, later)], [False, True])
+        q.leave(later)
+        self.assertTrue(q.may_go(old))
+
+    def test_the_room_line_follows_priority(self):
+        q = AdmissionQueue()
+        old, urgent = q.arrive(), q.arrive(-1)
+        q.room_refused(old, 0)
+        self.assertFalse(q.room_may_ask(urgent, 0, False) and q.room[0] is old)
+        self.assertIs(q.room[0], urgent)
+        self.assertFalse(q.room_may_ask(old, 1, False))
+        q.room_leave(urgent)
+        self.assertTrue(q.room_may_ask(old, 1, False))
+
 
 class MaxRunningOption(unittest.TestCase):
     def parse(self, *argv):
@@ -354,3 +374,49 @@ class MaxRunningOption(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PriorityControlLines(unittest.TestCase):
+    """The control lines with priorities: a read that gave way and waits for another waiter to go first is not held by
+    waiters that cannot go (one of a higher priority value its own slot outranks, nobody at all)."""
+
+    def engine(self):
+        e = object.__new__(ProcessEngine)
+        e.slot_cv, e.ctl = threading.Condition(), threading.Lock()
+        e.waiting, e.wait_lens, e.ctl_epoch, e.admitting = 0, [], 0, 0
+        e.slot_busy, e.slot_prio = [True, False], [-1, 0]   # slot 0: the read that gave way, at priority -1
+        e.alive = lambda: True
+        return e
+
+    def take(self, e, res, name, cancel, **kw):
+        g = e._take_control(cancel, **kw)
+        try:
+            while True:
+                next(g)
+        except StopIteration as s:
+            res[name] = s.value
+            if s.value:
+                time.sleep(0.1)
+                e._release_control()
+
+    def run_pair(self, other):
+        e, res = self.engine(), {}
+        stop = threading.Event()
+        threads = [threading.Thread(target=self.take, args=(e, res, "other", stop), kwargs=other, daemon=True),
+                   threading.Thread(target=self.take, args=(e, res, "parked", stop),
+                                    kwargs=dict(plen=1000, after_epoch=0, priority=-1), daemon=True)]
+        threads[0].start()
+        time.sleep(0.05)
+        threads[1].start()
+        threads[1].join(5)
+        stop.set()
+        for t in threads:
+            t.join(5)
+        return res
+
+    def test_a_lower_priority_waiter_does_not_hold_a_parked_read(self):
+        self.assertEqual(self.run_pair(dict(plen=500, priority=0)).get("parked"), True)
+
+    def test_an_image_encode_does_not_wait_for_a_parked_read(self):
+        res = self.run_pair(dict(plen=1))
+        self.assertEqual((res.get("other"), res.get("parked")), (True, True))

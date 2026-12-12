@@ -479,7 +479,7 @@ class ProcessEngine:
         if "ctl" not in self.__dict__:
             self.waiting = 0                            # requests waiting for ctl
             self.admitting = 0
-            self.wait_lens: list[list[int]] = []        # their [prompt length, priority]
+            self.wait_lens: list[list] = []             # their [prompt length, priority, gated, after_epoch]
             self.ctl_epoch = 0                          # times ctl was taken
             self.ctl = threading.Lock()                 # one admission or solo request at a time
             self.admission = AdmissionQueue()           # requests waiting for a free slot
@@ -1377,9 +1377,11 @@ class ProcessEngine:
     YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one (a higher-priority one: always)
 
     @staticmethod
-    def _ahead(e: list, plen: int, prio: int) -> bool:
-        """Whether the waiter `e` ([prompt length, priority]) goes before a request of `plen` tokens at `prio`: a lower
-        priority value, or the same one and under half the length."""
+    def _ahead(e: list, plen: int, prio: int | None) -> bool:
+        """Whether the waiter `e` goes before a request of `plen` tokens at `prio`: under half the length at the same
+        priority, or a lower priority value (a request's; a None one, a short command, defers by length alone)."""
+        if prio is None:
+            return e[0] * 2 <= plen
         return e[1] < prio or (e[1] == prio and e[0] * 2 <= plen)
 
     def _outranked(self, prio: int) -> bool:
@@ -1387,13 +1389,19 @@ class ProcessEngine:
         busy, prios = self.slot_busy, getattr(self, "slot_prio", None) or ()
         return any(b and p < prio for b, p in zip(busy, prios))
 
+    def _can_go(self, e: list) -> bool:
+        """Whether the waiter `e` may take the control lines now (caller holds slot_cv): it waits neither for a request
+        of a lower priority value to end nor for another waiter to go first.  Only these are let go first."""
+        plen, prio, gated, after = e
+        return not (gated and self._outranked(prio)) and (after is None or self.ctl_epoch > after)
+
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, priority: int | None = None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: let requests
         already waiting go first. `priority` (a request's; lower first): it also waits while a request of a lower
         value runs in a slot, so a prompt read of its own does not hold that request's windows back. None (a short
         command such as an image encode): the default priority's place, without that wait."""
         prio = 0 if priority is None else priority
-        entry = [plen, prio]
+        entry = [plen, prio, priority is not None, after_epoch]   # wait_lens' form
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -1405,14 +1413,19 @@ class ProcessEngine:
                     # engine gone and not restarting: end now rather than wait for lines nobody will answer
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    # after_epoch: once a waiter that may go has taken the lines, or none is left
+                    turn = after_epoch is None or self.ctl_epoch > after_epoch or \
+                        not any(e is not entry and self._can_go(e) for e in self.wait_lens)
                     if turn and priority is not None and self._outranked(prio):
                         turn = False
                 if turn and self.ctl.acquire(timeout=0.5):
-                    # a higher-priority or much shorter waiting request goes first: a decoder asking again is not held
-                    # behind long reads
+                    # a higher-priority or much shorter waiting request that may go goes first: a decoder asking again is
+                    # not held behind long reads.  A request of a lower priority value may have taken a slot meanwhile.
                     with self.slot_cv:
-                        shorter = any(e is not entry and self._ahead(e, plen, prio) for e in self.wait_lens)
+                        shorter = any(e is not entry and self._ahead(e, plen, priority) and self._can_go(e)
+                                      for e in self.wait_lens)
+                        if priority is not None and self._outranked(prio):
+                            shorter = True
                     if self.alive() and not shorter:
                         acquired = True
                         break
@@ -1429,8 +1442,10 @@ class ProcessEngine:
         finally:
             with self.slot_cv:
                 self.waiting = max(0, self.waiting - 1)
-                if entry in self.wait_lens:
-                    self.wait_lens.remove(entry)
+                for i, e in enumerate(self.wait_lens):
+                    if e is entry:
+                        del self.wait_lens[i]
+                        break
                 if acquired:
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
@@ -1465,7 +1480,7 @@ class ProcessEngine:
         same priority is under half this length and `free` slots are free; else None."""
         with self.slot_cv:
             room = sum(1 for b in self.slot_busy if not b) >= free
-            if (room and any(e[1] < prio for e in self.wait_lens)) or self._outranked(prio):
+            if (room and any(e[1] < prio and self._can_go(e) for e in self.wait_lens)) or self._outranked(prio):
                 return "priority"
             if room and any(e[1] == prio and e[0] * 2 <= plen for e in self.wait_lens):
                 return "shorter"
@@ -1598,7 +1613,7 @@ class ProcessEngine:
                     self._ctl_erred = False
                     def others():       # a request waiting moves this one into a slot, if one can ever hold it; one of
                         with self.slot_cv:      # a higher priority value would wait for this one anyway
-                            return any(e[1] <= prio for e in self.wait_lens)
+                            return any(e[1] <= prio or not e[2] for e in self.wait_lens)
                     for x in self._control(cancel, pending.append, stop_when=others, stop_soon=stop_soon,
                                            prompt_len=size()):
                         while pending:

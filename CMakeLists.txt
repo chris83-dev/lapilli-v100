@@ -1898,6 +1898,13 @@ add_executable(qsa_dec_attn_parity tests/models/qwen4exp/kernels/qsa_dec_attn_pa
 target_include_directories(qsa_dec_attn_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_dec_attn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME qsa_dec_attn_parity COMMAND qsa_dec_attn_parity 20)
+basalt_gpu_test(NAME qsa_dec_attn_a3b_parity COMMAND qsa_dec_attn_parity --a3b-draft)
+basalt_gpu_test(NAME qsa_dec_attn_a3b_fallback_parity COMMAND qsa_dec_attn_parity --a3b-draft)
+set_tests_properties(qsa_dec_attn_a3b_fallback_parity PROPERTIES ENVIRONMENT "BASALT_DRAFT_V70=0")
+basalt_gpu_test(NAME qsa_dec_attn_a3b_direct_parity
+  COMMAND ${CMAKE_COMMAND} "-DPARITY_EXE=$<TARGET_FILE:qsa_dec_attn_parity>"
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/qwen4exp/kernels/qsa_draft_compare.cmake)
+set_tests_properties(qsa_dec_attn_a3b_direct_parity PROPERTIES SKIP_REGULAR_EXPRESSION "A3B_DIRECT_SKIP_NON_VOLTA")
 add_executable(qsa_dec_fused_parity tests/models/qwen4exp/kernels/qsa_dec_fused_parity.cpp)
 target_include_directories(qsa_dec_fused_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_dec_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})

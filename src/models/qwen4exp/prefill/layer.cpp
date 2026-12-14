@@ -38,16 +38,22 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         }
         // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
         // l - 1 are this layer's block input, so at their layer the fp32 rows too
-        int tap = -1;
+        bool tapped = false;
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
-            if (owner.df_layers_[k] + 1 == l) tap = (int) k;
+            tapped = tapped || owner.df_layers_[k] + 1 == l;
         up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
-               half == 0 && tap < 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
-        if (tap >= 0) {   // the chunk's last rows
+               half == 0 && !tapped ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+        if (tapped) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
-            cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
-                              m.mixed + (size_t) (T - nt) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
-                              (size_t) nt, cudaMemcpyDeviceToDevice, m.cs);
+            for (size_t k = 0; k < owner.df_layers_.size(); ++k) {
+                if (owner.df_layers_[k] + 1 != l) continue;
+                if (cudaMemcpy2DAsync(owner.df_taps_ + k * N, (size_t) owner.df_ld_ * sizeof(float),
+                                      m.mixed + (size_t) (T - nt) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
+                                      (size_t) nt, owner.df_taps_host_ ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+                    err = "prefill: copying the DFlash taps failed";
+                    return false;
+                }
+            }
         }
         // a big chunk's peer activations leave now, before the routing (a small chunk's leave from Group::group, behind the
         // routing's copy)
@@ -85,6 +91,32 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         }
         if (half == 1 && basalt::kernels::cvec().covers(l))   // --control-vector-scaled
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+    }
+    // The final layer has no following block read: its tap is the output HC mix entering the head.
+    if (l + 1 == g.n_layers && owner.df_taps_ != nullptr) {
+        for (size_t k = 0; k < owner.df_layers_.size(); ++k) {
+            if (owner.df_layers_[k] != l) continue;
+            const int64_t nt = owner.dflash2_tap_rows(T);
+            const core::WeightRef *hn = m.wt->find("output_hc_norm.weight"),
+                                  *hd = m.wt->find("output_hc_down.weight"),
+                                  *hu = m.wt->find("output_hc_up.weight");
+            if (!hn || !hd || !hu || !hn->data || !hu->data ||
+                hu->kind != core::WeightKind::Bf16InF32 || hu->ne1 != D || hu->ne0 != LR) {
+                err = "prefill: the drafter's last-layer tap needs the output HC weights";
+                return false;
+            }
+            gr_norm_rs(m.R + (T - nt) * D, (const float*) hn->data, EPS, m.grs, m.xn16, nt, m.cs);
+            if (!bf16_proj(m.gemm, hd, m.xn16, m.lo, nt, "output_hc_down.weight", err)) return false;
+            gr_silu(m.lo, m.lo16, nt, m.cs);
+            up_mix(m.gemm, (const uint16_t*) hu->data, m.lo16, m.gated, m.R + (T - nt) * D, m.grs,
+                   (const float*) hn->data, m.mixed, nullptr, nullptr, nt, m.cs);
+            if (cudaMemcpy2DAsync(owner.df_taps_ + k * N, (size_t) owner.df_ld_ * sizeof(float), m.mixed,
+                                  (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) nt,
+                                  owner.df_taps_host_ ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+                err = "prefill: copying the DFlash last-layer tap failed";
+                return false;
+            }
+        }
     }
     return true;
 }

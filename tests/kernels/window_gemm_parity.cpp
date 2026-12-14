@@ -714,8 +714,8 @@ void parity_drafter_ffn(int64_t N, int64_t ff) {
     }
     // h's bf16 rounding can land a near-boundary value one step apart from the double chain's
     const bool ok = nonfinite == 0 && worst < 4e-3 && diff == 0;
-    std::printf("%-24s gate+up SwiGLU -> down, NVFP4 rounded: vs double %.3g; rows bitwise across T: %s%s\n",
-                "drafter ffn 2048/6144", worst, diff ? "NO" : "yes", ok ? "" : "  FAIL");
+    std::printf("drafter ffn %lld/%lld: gate+up SwiGLU -> down, NVFP4 rounded: vs double %.3g; rows bitwise across T: %s%s\n",
+                (long long) N, (long long) ff, worst, diff ? "NO" : "yes", ok ? "" : "  FAIL");
     if (!ok) ++fails;
     for (const Rounded* r : {&g, &u, &dn}) { cudaFree(r->d); cudaFree(r->sc); }
     cudaFree(d_x); cudaFree(act); cudaFree(h16); cudaFree(d_y);
@@ -793,14 +793,17 @@ void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool 
 int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
-    {   // (Lapilli) the window products' F8, NVFP4 and Q8-plane formats are upstream's Blackwell products (FP8 / FP4 and
-        // bf16 multiplies; their first launch fails on a V100); a V100 runs Gemma 4's windows as Q8Cols, checked by
-        // q8_cols_window_test
+    {
         int major = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) (void) cudaGetLastError();
         if (major < 10) {
-            std::printf("window_gemm_parity: skipped below compute capability 10.0 (%d.x here): the F8, NVFP4 and Q8-plane window products\n", major);
-            return 77;
+            // Small DFlash-shaped projections exercise BF16, Q8, NVFP4 and the fused FP4 SwiGLU on Volta.
+            parity({wg::Format::Bf16, 128, 256, "BF16 selector"});
+            parity_q8(128, 256);
+            parity_drafter_rounding(128, 256, "drafter FP4");
+            parity_drafter_ffn(256, 256);
+            std::printf("%s\n", fails ? "FAILED" : "all passed");
+            return fails ? 1 : 0;
         }
     }
     if (argc > 1 && std::strcmp(argv[1], "--bench27") == 0) {

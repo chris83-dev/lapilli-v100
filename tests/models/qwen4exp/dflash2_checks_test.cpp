@@ -60,15 +60,15 @@ int main() {
     check(!dflash2_shapes_fit(2048, 5, 0, 2, 128, 6144, 16, 5, qwen4) && !dflash2_shapes_fit(2048, 5, 16, 2, 128, 0, 16, 5, qwen4),
           "a zero head count or ff");
     check(!dflash2_shapes_fit(2048, 5, 16, 2, 128, 6144, 3, 5, qwen4), "convolution groups that do not divide the width");
-    // target layers: an index whose next layer is in the model, checked before narrowing
+    // target layers: any layer in the model, checked before narrowing
     const auto layer = [](const char* v) { return entry(std::string("{\"l\": ") + v + "}").members["l"]; };
-    check(dflash2_target_ok(layer("38"), 40) && !dflash2_target_ok(layer("39"), 40), "the last target is the next-to-last layer");
+    check(dflash2_target_ok(layer("39"), 40) && !dflash2_target_ok(layer("40"), 40), "the last target is the last layer");
     check(!dflash2_target_ok(layer("-1"), 40) && !dflash2_target_ok(layer("2.0"), 40) && !dflash2_target_ok(layer("\"3\""), 40),
           "a negative, fractional or string target layer is refused");
     check(!dflash2_target_ok(layer("2147483647"), 40) && !dflash2_target_ok(layer("4294967297"), 40) &&
               !dflash2_target_ok(layer("18446744073709551615"), 40),
           "target layers at int's and uint64's edges are refused, not wrapped");
-    check(!dflash2_target_ok(layer("0"), 1) && !dflash2_target_ok(layer("0"), 0), "a model without a next layer has no targets");
+    check(dflash2_target_ok(layer("0"), 1) && !dflash2_target_ok(layer("0"), 0), "a one-layer model has one target");
 
     // the limits hold whatever the section holds: shapes a huge section would hold, past the row limit
     check(dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, 5, 256, 2048), "the Qwen4 drafter's shapes are inside the limits");

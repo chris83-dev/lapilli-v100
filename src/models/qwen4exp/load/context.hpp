@@ -31,6 +31,7 @@ struct Context {
     LayerSplit* split = nullptr;   ///< gpu-mode split: the stages' cut, behind the shared SplitHooks driver
     bool* multi_gpu = nullptr;
     const bool* pipe_want = nullptr;
+    bool* pipe_batch_want = nullptr;
     const int* kPairMibLater = nullptr;
     const bool* no_spec = nullptr;
     basalt::kernels::RopeScaling* rope_cfg = nullptr;
@@ -160,6 +161,7 @@ int sessions(Context& context);
 int sources(Context& context);
 int cache_size(Context& context);
 int cache_fill(Context& context);
+int64_t elastic_kv_floor(Context& context);
 int token_path(Context& context);
 int resident_plan(Context& context);
 int split_plan(Context& context);

@@ -43,6 +43,8 @@ int Prefill::Run::Chunk::finish() {
         owner.next_run_ = std::async(std::launch::async, [&owner = owner, tokens = tokens, c0 = c0, T = T, p0 = p0] {
             return owner.next_->run_impl(tokens + c0, T, p0, owner.next_err_);
         });
+        // A host tap buffer holds one chunk. Do not let any stage overwrite it until the tail consumed this chunk.
+        if (owner.df_taps_host_ && !owner.drain_pipeline(err)) return -1;
         owner.hand_buf_ ^= 1;
         return 0;   // the last stage reports the chunk (on_chunk)
     }

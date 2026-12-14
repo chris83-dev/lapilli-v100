@@ -59,7 +59,8 @@ frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's
 ## Drafting
 
 On by default (`--spec` default 8; `--spec 0` turns it off): on one card with the pack's DFlash 2 block drafter when it has one
-(below), else and with several cards with its MTP drafter. Greedy output is bitwise the same with drafting on or off while the
+(below), otherwise with its MTP drafter. With several cards, MTP is the default when the pack has it; `--drafter dflash2`
+selects DFlash 2, including with a layer split. Greedy output is bitwise the same with drafting on or off while the
 same experts run on the GPU. On a card that does not hold every expert, the drafter's VRAM shrinks the expert cache, and an
 expert computed on the CPU rounds differently from the GPU, so a greedy answer can fork after some tokens (as between [vision
 modes](../running.md#vision---vision)). The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`,
@@ -68,8 +69,7 @@ lacks, instead of the whole 248,320-row head. A pack converted without it drafts
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16) joins a pack as its `dflash2` section and is then the default drafter on one card (`--drafter mtp` takes
-the MTP instead; with several cards the MTP is the default and `--drafter dflash2` asks for the block drafter, which runs
-without a layer split):
+the MTP instead; with several cards `--drafter dflash2` selects the block drafter):
 
 ```sh
 python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35B-A3B.basalt --undo-dir UNDO
@@ -82,7 +82,7 @@ that the conversations used: each draft's anchor, a prompt's latest 768) exactly
 through a 2-bit copy of the head (which it then does not hold); a list it cannot read (a size that is not whole token
 ids, repeated ids, ids outside the vocabulary) fails the load; it is not treated as absent. It is much faster than the
 MTP on structured output (97% of its drafts kept, 7.4 tokens a window), level on conversation and a little slower on
-prose. It runs on one card (no layer split).
+prose.
 
 ## Speed
 
@@ -106,3 +106,34 @@ Concurrent greedy requests of 256 tokens, aggregate tok/s:
 | Qwen3.6-35B-A3B | | 1,362 | 2,266 | 2,084 |
 
 On the RTX 5060 Ti alone: 124 tok/s conversation, 200 structured output, 130 prose.
+
+## Layer split with elastic KV on two V100s
+
+`--gpu-mode split` backs each session's first cells on every card and gives the rest of its K/V to that card's expert cache as an elastic tail. Each card has its own cache and its own KV side. A request that needs more cells takes them from the cache of every card, and idle conversations give them back. The start log has one `kv` line per card, and the slot line names each stage cache.
+
+With `--drafter dflash2`, the split keeps the drafter and a copy of the output head on the first card. Its target-layer
+features are relayed through pinned host memory, so the cards do not need peer access. During prompt reading, each chunk
+waits for all stages and its drafter context to finish before the next chunk starts; this conservative relay can make a
+split prompt slower. Each chunk supplies at most its last 2,048 rows to the drafter.
+
+With two cards, an MTP or DFlash 2 drafter and at least two running slots, the server can overlap two groups of decode
+windows across the split. It does so automatically when each card holds every expert of its layers, the slots' KV is
+resident and the window graphs fit; `--adapt-fixed` does not use this pipeline. Prompt reads and expert swaps can pause it.
+Vision can stay enabled for text-only requests, but a round containing a slot with image positions runs without the
+pipeline. Once that slot is no longer in the round, eligible text-only rounds can pipeline again.
+
+When elastic KV needs room that would take expert-cache slots, the second batch chain gives up its device memory when it
+is safe to do so. The server continues without the batch pipeline, which stays off until restart; the log reports the
+give-back. The `basalt batch` line also reports how many windows used the pipeline.
+
+Measured on 2 x Tesla V100-SXM2-16GB (NVLink, P2P off), the NVFP4 pack, `--max-context 750000`, 5 slots, MTP drafter on, against `--gpu-mode peer`:
+
+| | peer | split |
+| --- | ---: | ---: |
+| 1 conversation, decode (tok/s) | 104 | 111-123 |
+| 4 conversations, total (tok/s) | 94-98 | 96-101 |
+| 50k-token prompt, first token (s) | 12.3 | 15.6 |
+| Main / second card utilisation | 95% / 19% | 48% / 54% |
+| Main / second card power | 178 W / 71 W | 131 W / 138 W |
+
+With `--vram-reserve-mib 5500` to force the pressure, five 16k-token prompts at the same time shrank each card's cache (4528 to 3859 slots on CUDA0) with no refused request, and a needle in a 12k-word prompt came back correctly after the shrinks. Not tested: more than two cards and images.

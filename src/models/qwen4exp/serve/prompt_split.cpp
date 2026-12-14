@@ -165,6 +165,15 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
             return false;
         }
     }
+    const bool old_df_host = rt_.df_prompt_host_;
+    if (rt_.df_on) {
+        const auto& targets = rt_.dflash2.config().targets;
+        const int64_t ld = rt_.dflash2.tap_ld();
+        rt_.df_prompt_host_ = true;
+        rt_.sp.set_dflash2_taps(rt_.df_host_[1], ld, basalt::core::Dflash2Drafter::kTapRows, targets, true);
+        for (PromptStage* st : run)
+            st->sp.set_dflash2_taps(rt_.df_host_[1], ld, basalt::core::Dflash2Drafter::kTapRows, targets, true);
+    }
     const double ms_setup = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     ran = true;
     // the main card: layers [0, lb) of every chunk, handing each but the last on; the tier cards compute no
@@ -245,6 +254,10 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
         return true;
     };
     last.sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
+        if (rt_.df_on) {
+            const int nt = (int) rt_.sp.dflash2_tap_rows(T);
+            if (!rt_.dflash2.commit_host(rt_.df_read_sess, rt_.df_host_[1], nt, p0 + T - nt, ce)) return false;
+        }
         const int64_t HCN = rt_.g.hc * rt_.g.n_embd;
         const int64_t r0 = std::max<int64_t>(0, first_cell - p0);
         for (int64_t r = r0; r < T && p0 < in_place_from;) {
@@ -342,6 +355,15 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
         ok = rt_.sp.run(ids + c_end, b_end - c_end, c_end, e);
     }
     rt_.sp.set_stage(0, -1, nullptr);
+    if (rt_.df_on) {
+        const auto& targets = rt_.dflash2.config().targets;
+        const int64_t ld = rt_.dflash2.tap_ld();
+        rt_.df_prompt_host_ = old_df_host;
+        rt_.sp.set_dflash2_taps(old_df_host ? rt_.df_host_[1] : rt_.dflash2.taps(1), ld,
+                                basalt::core::Dflash2Drafter::kTapRows, targets, old_df_host);
+        for (PromptStage* st : run)
+            st->sp.set_dflash2_taps(nullptr, 0, 0, {});
+    }
     rt_.sp.set_peer_share(true);
     {
         const bool issued = refill_issue.valid() && refill_issue.get();

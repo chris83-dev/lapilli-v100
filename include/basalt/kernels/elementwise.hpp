@@ -105,6 +105,10 @@ void signal_flag(uint32_t* flag, uint32_t value, void* stream);
 /// device memory with a kernel, so the handoff stays on the compute queue (a memcpy node is a copy-engine
 /// operation, which is submitted separately and costs a flush per node).
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream);
+/// Publish local device rows to a peer-visible buffer, fencing each writer at system scope.
+void copy_to_peer_visible(float* dst, const float* src, int64_t n, void* stream);
+/// Read a peer-visible buffer after the producer's system-scope publication.
+void copy_from_peer_visible(float* dst, const float* src, int64_t n, void* stream);
 /// acc[tok[i], :] += w[i] * rows[i, :] for `n` rows of `width` floats whose tokens are all distinct (one expert's rows): no
 /// two threads touch one element, and launches in order on one stream add in a fixed order.
 void accumulate_rows(float* acc, const float* rows, const float* w, const int32_t* tok, int64_t n, int64_t width, void* stream);

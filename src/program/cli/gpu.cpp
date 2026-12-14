@@ -130,8 +130,8 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     // a split hands a window's activations from one card to the next and a peer reads its experts device to device: both
     // want peer access, which every pair opts into once per process
     // (Lapilli) BASALT_PEER_NO_P2P=1 (or STRATA_PEER_NO_P2P=1, Strata's setting) leaves every pair without peer access, as
-    // does the default as soon as a chosen card is a Volta (compute 7.x): direct copies between two V100s were found to
-    // return wrong data. The copies then go the long way, through the host, as for a pair the driver refuses.
+    // does the default as soon as a chosen card is a Volta (compute 7.x): direct copies returned wrong data on the original
+    // test machine. The copies then go the long way, through the host, as for a pair the driver refuses.
     // BASALT_PEER_NO_P2P=0 requests peer access anyway. enable_peer_access() itself keeps the same rule (card_link.cpp).
     if (gc.cards.size() > 1) {
         const char* why = "";

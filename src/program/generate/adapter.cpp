@@ -216,6 +216,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
     for (size_t i = 0; i < images.size(); ++i) {
         if (image_at[i] < 0 || image_at[i] >= (int64_t) toks.size() || (i > 0 && image_at[i] < image_at[i - 1])) {
             basalt::log::error("basalt generate", "--image-at must rise and stay inside the prompt");
+            sess->images_done();
             return 2;
         }
         blocks[i].at = image_at[i];
@@ -232,6 +233,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
             : sess->encode_image(bytes.data(), bytes.size(), blocks[i].rows, blocks[i].n_rows, blocks[i].grid);
         if (!er.ok()) {
             basalt::log::error("basalt generate", "%s: %s", images[i].c_str(), er.message.c_str());
+            sess->images_done();
             return 1;
         }
         basalt::log::info("basalt generate", "image %s -> %d rows in %.0f ms", images[i].c_str(), blocks[i].n_rows,

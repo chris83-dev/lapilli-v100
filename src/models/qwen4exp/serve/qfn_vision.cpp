@@ -15,6 +15,7 @@
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "qfn_session.hpp"
 
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::qwen4exp::serve {
@@ -165,52 +166,71 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t 
 }
 
 // ---- the encoder
+void QfnEngine::vis_res_upload() {
+    auto upload = [&](int32_t* dst) {
+        const cudaError_t status = res_put(dst);
+        if (status != cudaSuccess) {
+            basalt::log::error("basalt serve", "image encoder: residency upload failed: %s", cudaGetErrorString(status));
+            std::exit(1);
+        }
+    };
+    if (d_res != nullptr) upload(d_res);
+    for (auto& st : stages) {
+        const basalt::core::OnDevice on(st->dev);
+        upload(st->d_res);
+    }
+}
 
-// The encoder works in the last slots of the expert cache, as a prompt read's buffers do: the experts there are marked
-// missing meanwhile, and vis_detach gives each its expert back from RAM.
+// The encoder works in the last slots of the expert cache; vis_detach restores the experts afterwards.
 bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
-    if (pf_parts.size() != 1 || pf_parts[0].first < 0 || !stages.empty()) {
-        e = "the in-engine image encoder needs one GPU's expert cache with a prompt lend region";
-        return false;
-    }
-    if (vis_attached_tokens >= tokens) return true;
-    if (vis_attached_tokens > 0) vis_detach();
+    const basalt::core::OnDevice on(0);
+    if (host_res.empty()) { e = "the image encoder needs an expert-cache residency table"; return false; }
+    for (const PfPart& p : pf_parts)
+        if (!p.lent.empty()) { e = "a prompt's loan is still out"; return false; }
     ba_join();
     if (!ver.wait_commit(e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
-    PfPart& p = pf_parts[0];
-    if (!p.lent.empty()) { e = "a prompt's loan is still out"; return false; }
-    const int64_t k = serve_loans::cache_slots_for(*p.cache, vis_enc.arena_bytes(tokens));
-    // the room: the cache's tail down to the first slot whose expert has no RAM copy to refill it from (never less than
-    // the prompt path's loan region, which always has one)
-    std::vector<uint8_t> in_ram;
-    if (srcp == &src && src.complement_ready()) {
-        in_ram.resize(host_res.size());
-        for (size_t i = 0; i < host_res.size(); ++i)
-            in_ram[i] = src.resident_blob((int64_t) i / g.n_expert, (int64_t) i % g.n_expert) != nullptr;
+    for (const auto& st : stages) {
+        const basalt::core::OnDevice stage_device(st->dev);
+        if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("stage device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     }
-    const int64_t floor = basalt::program::image_lend_floor(host_res, in_ram, p.cache->slots());
-    const int64_t room = p.cache->slots() - std::min<int64_t>(floor, p.first);
+    PfPart main_part;
+    main_part.cache = &xcache;
+    const int64_t live = xcache.slots();
+    const int64_t k = serve_loans::cache_slots_for(xcache, vis_enc.arena_bytes(tokens));
+    const int64_t last_layer = multi_gpu ? split_at[0] : g.n_layers;
+    // Only CUDA0's layers own slots in this cache. A slot without a RAM home cannot be overwritten.
+    int64_t floor = 0;
+    if (srcp == &src && src.complement_ready()) {
+        for (int64_t l = 0; l < last_layer; ++l)
+            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                const int32_t slot = host_res[(size_t) (l * g.n_expert + ex)];
+                if (slot >= 0 && slot < live && src.resident_blob(l, ex) == nullptr)
+                    floor = std::max<int64_t>(floor, (int64_t) slot + 1);
+            }
+    }
+    const int64_t room = live - floor;
     if (k <= 0 || k > room) {
         e = "the image needs " + std::to_string((long long) k) + " expert-cache slots and " + std::to_string((long long) room) +
             " can be lent";
         return false;
     }
-    const int32_t first = (int32_t) (p.cache->slots() - k);
-    for (int64_t l = p.lb; l < p.le; ++l)
+    const int32_t first = (int32_t) (live - k);
+    vis_loan_active = true;
+    for (int64_t l = 0; l < last_layer; ++l)
         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
             const size_t i = (size_t) (l * g.n_expert + ex);
-            if (host_res[i] >= first) {
-                p.lent.emplace_back((int32_t) i, host_res[i]);
+            if (host_res[i] >= first && host_res[i] < live) {
+                vis_lent.emplace_back((int32_t) i, host_res[i]);
                 host_res[i] = basalt::core::kNotResident;
             }
         }
-    res_upload();
+    vis_res_upload();
     std::string eerr;
-    if (!vis_enc.attach(p.cache->device_slot(first), part_bytes(p, first), (int) tokens, eerr)) {
+    if (!vis_enc.attach(xcache.device_slot(first), part_bytes(main_part, first), (int) tokens, eerr)) {
         e = eerr.empty() ? "the encoder could not be placed" : eerr;
         vis_detach();
         return false;
@@ -219,36 +239,47 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     return true;
 }
 
-// the lent slots get their experts back from RAM, in the same slots, then the table goes up again
+// The lent slots get their experts back from RAM, then the table goes up again.
 void QfnEngine::vis_detach() {
-    if (pf_parts.empty()) return;
-    PfPart& p = pf_parts[0];
+    if (!vis_loan_active) return;
+    const basalt::core::OnDevice on(0);
     if (vis_attached_tokens > 0) vis_enc.detach();
     vis_attached_tokens = 0;
+    const cudaError_t sync = cudaDeviceSynchronize();
+    if (sync != cudaSuccess) {
+        basalt::log::error("basalt serve", "image encoder: device synchronization failed: %s", cudaGetErrorString(sync));
+        std::exit(1);
+    }
     std::string e;
-    for (const auto& [i, slot] : p.lent) {
+    for (const auto& [i, slot] : vis_lent) {
         const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
         const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
-        if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) {
-            basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
-            return;
+        if (b == nullptr || !xcache.fill_slot_queued(slot, b, e, nb)) {
+            basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s",
+                               b == nullptr ? "expert has no refill source" : e.c_str());
+            std::exit(1);
         }
-        host_res[(size_t) i] = slot;
     }
-    if (!p.lent.empty() && !p.cache->sync_queued(e)) {
+    if (!vis_lent.empty() && !xcache.sync_queued(e)) {
         basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
-        return;
+        std::exit(1);
     }
-    p.lent.clear();
-    p.lent_chunk = 0;
-    p.first_now = -1;   // the prompt path lays its buffers out again at its next loan
-    res_upload();
+    for (const auto& [i, slot] : vis_lent) host_res[(size_t) i] = slot;
+    vis_lent.clear();
+    vis_loan_active = false;
+    if (!pf_parts.empty()) pf_parts[0].first_now = -1;
+    vis_res_upload();
 }
 
 bool QfnEngine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
-    if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
+    const int64_t tokens = std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1);
+    if (tokens > vis_attached_tokens) {
+        vis_detach();
+        if (!vis_attach(tokens, e)) return false;
+    }
     if (!vis_enc.encode(patches, sz, rows)) {
         e = "the vision encoder failed: " + vis_enc.last_error();
+        vis_detach();
         return false;
     }
     return true;

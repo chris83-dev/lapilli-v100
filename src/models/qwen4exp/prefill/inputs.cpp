@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include <algorithm>
 #include <future>
@@ -18,8 +19,18 @@ bool Prefill::Run::Chunk::inputs() {
     // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
     // previous stage handed on
     if (owner.hand_in_ != nullptr) {
-        if (cudaMemcpyAsync(m.R, owner.hand_in_ + (size_t) c0 * D, (size_t) T * D * 4, cudaMemcpyHostToDevice, m.cs) !=
-            cudaSuccess) {
+        const size_t bytes = (size_t) T * D * sizeof(float);
+        if (owner.hand_in_peer_) {
+            // Pull on the consumer: m.R may be a VMM loan accessible only on this device.
+            basalt::kernels::copy_from_peer_visible(m.R, owner.hand_in_peer_ + (size_t) c0 * D, T * D, m.cs);
+            // The producer may reuse its slot once this run returns, including on cancellation.
+            const cudaError_t done = cudaStreamSynchronize(m.cs);
+            if (done != cudaSuccess) {
+                err = std::string("prefill: the layer split's peer hand-off: ") + cudaGetErrorString(done);
+                return false;
+            }
+        } else if (cudaMemcpyAsync(m.R, owner.hand_in_ + (size_t) c0 * D, bytes,
+                                   cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
             err = "prefill: the layer split's hand-off upload failed";
             return false;
         }

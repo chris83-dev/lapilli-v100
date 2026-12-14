@@ -1,12 +1,15 @@
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/host_plan.hpp"
 
 #include <cstdlib>   // getenv
+#include <cstring>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -60,24 +63,98 @@ int QfnEngine::init_verify() {
 
     n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
-    pipe_on = pipe_want && n_stages == 2;
+    pipe_on = pipe_want && n_stages == 2 && !df_on;
+    pipe_batch_on = pipe_batch_want && n_stages == 2 && !split_same;
+    if (pipe_batch_want && !pipe_batch_on) o.vram_reserve_mib -= kPipeReserveMib;
+    if (pipe_batch_on && !g.dense() &&
+        ((int64_t) host_res.size() < g.n_layers * g.n_expert ||
+         !experts_home(host_res, 0, g.n_layers * g.n_expert))) {
+        pipe_batch_on = false;
+        o.vram_reserve_mib -= kPipeReserveMib;
+        basalt::log::info("basalt serve", "pipe batch: off: not every expert is resident");
+    }
+    if (pipe_batch_on) {
+        const basalt::core::OnDevice on_h(hist_dev);
+        if (cudaMalloc(&d_hist_b, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
+            basalt::log::error("basalt serve", "the second penalty-history allocation failed");
+            return 1;
+        }
+    }
 
     if (n_stages > 1) {
         const size_t hb = (size_t) basalt::kernels::kVerifyMaxT *
                           (size_t) basalt::core::Verifier::handoff_floats(g) * sizeof(float);
-        std::vector<float*> hand((size_t) n_stages - 1, nullptr);
-        for (float*& h : hand) {
+        const char* split_peer = std::getenv("BASALT_SPLIT_PEER_HANDOFF");
+        int device_count = 0;
+        bool peer_requested = split_peer != nullptr && std::strcmp(split_peer, "1") == 0 && !split_same;
+        if (peer_requested) {
+            const cudaError_t count_error = cudaGetDeviceCount(&device_count);
+            if (count_error != cudaSuccess) {
+                (void) cudaGetLastError();
+                peer_requested = false;
+            } else {
+                peer_requested = !basalt::core::peer_access_off(device_count);
+            }
+        }
+        // Each edge owns its producer's VRAM. The consumer reads it directly after the existing hand-off ordering.
+        auto make_hand = [&](int src, int dst, float*& h, bool& peer_hand, bool second_chain) {
+            peer_hand = false;
+            int can = 0;
+            if (peer_requested && src != dst) {
+                const cudaError_t can_error = cudaDeviceCanAccessPeer(&can, dst, src);
+                if (can_error != cudaSuccess) { (void) cudaGetLastError(); can = 0; }
+            }
+            if (can) {
+                const basalt::core::OnDevice on_dst(dst);
+                const cudaError_t enabled = cudaDeviceEnablePeerAccess(src, 0);
+                if (enabled == cudaSuccess || enabled == cudaErrorPeerAccessAlreadyEnabled) {
+                    if (enabled == cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+                    const basalt::core::OnDevice on_src(src);
+                    size_t free_bytes = 0, total_bytes = 0;
+                    const size_t reserve = (size_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20;
+                    const cudaError_t info_error = cudaMemGetInfo(&free_bytes, &total_bytes);
+                    if (info_error != cudaSuccess) (void) cudaGetLastError();
+                    const bool fits = info_error == cudaSuccess && free_bytes >= reserve && hb <= free_bytes - reserve;
+                    cudaError_t alloc_error = cudaSuccess;
+                    if (fits) alloc_error = cudaMalloc((void**) &h, hb);
+                    if (alloc_error != cudaSuccess) (void) cudaGetLastError();
+                    if (fits && alloc_error == cudaSuccess) {
+                        if (second_chain) {
+                            hand_b_device = h;
+                            hand_b_device_id = src;
+                        } else {
+                            hand_devices.emplace_back(src, h);
+                        }
+                        // cudaMemset may be asynchronous with respect to non-blocking verifier streams.
+                        if (cudaMemset(h, 0, hb) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) return false;
+                        peer_hand = true;
+                        return true;
+                    }
+                }
+                if (enabled != cudaSuccess && enabled != cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+            }
             float* hh = nullptr;
-            if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-                basalt::log::error("basalt serve", "the layer-split hand-off allocation failed");
-                return 1;
-            }
-            hand_hosts.push_back(hh);
-            if (cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
-                basalt::log::error("basalt serve", "the layer-split hand-off allocation failed");
-                return 1;
-            }
+            if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
+                return false;
+            if (second_chain) hand_b_host = hh;
+            else hand_hosts.push_back(hh);
+            if (cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) return false;
             std::memset(hh, 0, hb);
+            return true;
+        };
+        std::vector<float*> hand((size_t) n_stages - 1, nullptr);
+        std::vector<bool> hand_peer((size_t) n_stages - 1, false);
+        for (int st = 0; st + 1 < n_stages; ++st) {
+            const int src = st == 0 || split_same ? 0 : stages[(size_t) st - 1]->dev;
+            const int dst = split_same ? 0 : stages[(size_t) st]->dev;
+            bool is_peer = false;
+            if (!make_hand(src, dst, hand[(size_t) st], is_peer, false)) {
+                basalt::log::error("basalt serve", "the layer-split hand-off allocation failed");
+                return 1;
+            }
+            hand_peer[(size_t) st] = is_peer;
+            basalt::log::info("basalt serve", "layer split hand-off CUDA%d to CUDA%d: %s", src, dst,
+                              is_peer ? "peer VRAM" : "pinned host");
         }
         split_drive.base = &drive;
         split_drive.n = n_stages;
@@ -86,6 +163,8 @@ int QfnEngine::init_verify() {
             stage_ver(st).set_route_prior(o.route.prior);
             stage_ver(st).set_stage(st == 0 ? 0 : split_at[(size_t) st - 1], st + 1 < n_stages ? split_at[(size_t) st] : -1,
                                     st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
+            stage_ver(st).set_peer_handoff(st > 0 && hand_peer[(size_t) st - 1],
+                                          st + 1 < n_stages && hand_peer[(size_t) st]);
             split_drive.end[st] = st + 1 < n_stages ? split_at[(size_t) st] : g.n_layers;
             split_drive.cache_base[st] = drive.d.cache_base;
             split_drive.cache_slot_off[st] = drive.d.cache_slot_off;
@@ -117,24 +196,29 @@ int QfnEngine::init_verify() {
             }
         }
         for (int st = 0; st + 1 < n_stages; ++st) stage_ver(st).set_next(&stage_ver(st + 1), &split_drive);
-        if (pipe_on) {
+        if (pipe_on || pipe_batch_on) {
             GpuStage& gs = *stages[0];
             float* hand_b = nullptr;
-            if (cudaHostAlloc((void**) &hb_host, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostGetDevicePointer((void**) &hand_b, hb_host, 0) != cudaSuccess ||
-                cudaMalloc(&pair_snap, basalt::core::Verifier::pair_snapshot_bytes(g, ss, 0, split_at[0])) != cudaSuccess) {
+            bool peer_b = false;
+            if (!make_hand(0, gs.dev, hand_b, peer_b, true) ||
+                (pipe_on && cudaMalloc(&pair_snap, basalt::core::Verifier::pair_snapshot_bytes(g, ss, 0, split_at[0])) != cudaSuccess)) {
                 basalt::log::error("basalt serve", "the pipelined windows' buffers failed");
                 return 1;
             }
-            std::memset(hb_host, 0, hb);
             ver_b.set_route_tail_skip(o.route.tail_skip);
             gs.ver_b.set_route_tail_skip(o.route.tail_skip);
             ver_b.set_route_prior(o.route.prior);
             gs.ver_b.set_route_prior(o.route.prior);
             ver_b.set_stage(0, split_at[0], nullptr, hand_b);
             gs.ver_b.set_stage(split_at[0], -1, hand_b, nullptr);
-            ver.set_pipelined(pair_snap);
-            ver_b.set_pipelined(pair_snap);
+            ver_b.set_peer_handoff(false, peer_b);
+            gs.ver_b.set_peer_handoff(peer_b, false);
+            basalt::log::info("basalt serve", "pipelined hand-off CUDA0 to CUDA%d: %s", gs.dev,
+                              peer_b ? "peer VRAM" : "pinned host");
+            if (pipe_on) {
+                ver.set_pipelined(pair_snap);
+                ver_b.set_pipelined(pair_snap);
+            }
             const basalt::core::OnDevice on(gs.dev);
             basalt::core::VerifyHits vs;
             vs.d_res = gs.d_res;
@@ -150,7 +234,7 @@ int QfnEngine::init_verify() {
             }
             ver_b.set_next(&gs.ver_b, &split_drive_b);
             split_drive_b = split_drive;
-            basalt::log::info("basalt serve", "pipelined windows: on");
+            basalt::log::info("basalt serve", "%s", pipe_on ? "pipelined solo windows: on" : "pipe batch: second chain initialized");
         }
         std::string plan_s = "0-" + std::to_string(split_at[0] - 1) + " (CUDA0)";
         for (int st = 1; st < n_stages; ++st)
@@ -171,17 +255,54 @@ int QfnEngine::init_verify() {
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}), err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
-        (df_on && !dflash2.bind(&native_head, n_vocab, err))) {
+        (df_on && !dflash2.bind(multi_gpu ? &mtp_head : &native_head, n_vocab, err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
     }
-    if (df_on) {   // the windows and the prompt chunks write the block drafter's taps
-        ver.set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
-        sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+    if (df_on) {
+        const auto& targets = dflash2.config().targets;
+        const int64_t ld = dflash2.tap_ld();
+        if (n_stages > 1 || split_ready) {
+            const size_t bytes = (size_t) basalt::core::Dflash2Drafter::kTapRows * (size_t) ld * sizeof(float);
+            if (basalt::core::host_alloc((void**) &df_host_[1], bytes, cudaHostAllocPortable) != cudaSuccess ||
+                (n_stages > 1 && basalt::core::host_alloc((void**) &df_host_[0],
+                    (size_t) basalt::kernels::kVerifyMaxT * (size_t) ld * sizeof(float),
+                    cudaHostAllocPortable) != cudaSuccess) ||
+                (pipe_batch_on && basalt::core::host_alloc((void**) &df_host_[2],
+                    (size_t) basalt::kernels::kVerifyMaxT * (size_t) ld * sizeof(float),
+                    cudaHostAllocPortable) != cudaSuccess)) {
+                basalt::log::error("basalt serve", "dflash2: pinned split tap buffers could not be allocated");
+                return 1;
+            }
+        }
+        if (n_stages > 1) {
+            for (int st = 0; st < n_stages; ++st)
+                stage_ver(st).set_dflash2_taps(df_host_[0], ld, targets, true);
+        } else {
+            ver.set_dflash2_taps(dflash2.taps(0), ld, targets);
+        }
+        df_prompt_host_ = multi_gpu;
+        sp.set_dflash2_taps(df_prompt_host_ ? df_host_[1] : dflash2.taps(1), ld,
+                            basalt::core::Dflash2Drafter::kTapRows, targets, df_prompt_host_);
+        if (df_prompt_host_)
+            for (auto& st : stages)
+                st->sp.set_dflash2_taps(df_host_[1], ld, basalt::core::Dflash2Drafter::kTapRows, targets, true);
     }
-    if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}), err)) {
+    if ((pipe_on || pipe_batch_on) && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}), err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
         return 1;
+    }
+    if (df_on && pipe_batch_on) {
+        const auto& targets = dflash2.config().targets;
+        const int64_t ld = dflash2.tap_ld();
+        for (int st = 0; st < 2; ++st)
+            stage_verb(st).set_dflash2_taps(df_host_[2], ld, targets, true);
+    }
+    chains_[0].v0 = &ver;
+    chains_[0].v1 = n_stages > 1 ? &stage_ver(1) : nullptr;
+    if (pipe_batch_on) {
+        chains_[1].v0 = &ver_b;
+        chains_[1].v1 = &stages[0]->ver_b;
     }
     // each stage's verifier gets its stage's slot sessions (a K/V without batch kernels has none: the slots take turns)
     turns = o.batch > 0 && !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
@@ -197,9 +318,29 @@ int QfnEngine::init_verify() {
             }
         }
     }
+    if (pipe_batch_on && !turns) {
+        for (size_t k = 0; k < 2; ++k) {
+            std::vector<basalt::core::SessionState*> ptrs;
+            for (auto& u : bslot_ss[k]) ptrs.push_back(u.get());
+            const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+            if (!stage_verb((int) k).init_slots(ptrs, err)) {
+                basalt::log::error("basalt serve", "slots, chain B stage %zu: %s", k + 1, err.c_str());
+                return 1;
+            }
+        }
+    }
+    // Chain B's verifier and slot arenas are allocated; its startup allowance can now fund graph capture without
+    // being counted again as part of the runtime reserve.
+    if (pipe_batch_on) o.vram_reserve_mib -= kPipeReserveMib;
     for (int st = 0; st < n_stages && n_stages > 1; ++st) {
         split_drive.plan[st] = stage_ver(st).plan_sink();
-        if (pipe_on) split_drive_b.plan[st] = stage_verb(st).plan_sink();
+        if (pipe_on || pipe_batch_on) split_drive_b.plan[st] = stage_verb(st).plan_sink();
+    }
+    // each stage's verifier takes its own side's graph room (side st = stage st, its card's cache)
+    for (int st = 1; st < n_stages; ++st) {
+        const int side = st;
+        stage_ver(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
+        if (pipe_on || pipe_batch_on) stage_verb(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
     }
     // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
     win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;

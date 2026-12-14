@@ -167,7 +167,11 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
         head_tok = chunk > 0 ? head : 0;
     }
     rt_.sp.set_head_chunk(head_tok);
-    const int64_t want = want_full;
+    // the loans lie in every loaned part's cache for the shared chunk relend() chose (the least over the parts): a read
+    // never asks for a bigger one
+    bool loaned = false;
+    for (const PfPart& p : rt_.pf_parts) loaned = loaned || p.first >= 0;
+    const int64_t want = loaned && rt_.o.prefill_chunk > 0 ? std::min<int64_t>(want_full, rt_.o.prefill_chunk) : want_full;
     if (want <= 0) {
         e = "prefill: cannot lend buffers for an empty request segment";
         return false;
@@ -252,7 +256,8 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
         }
         std::vector<serve_loans::LentEntry> again;   // taken again: their slots hold no expert
         if (!p.lent.empty()) {
-            if (want <= p.lent_chunk && p.sp->ring_depth() == ring_now && !ov_copied &&
+            // a re-plan (relend: the cache shrank or grew) leaves first_now at -1: the old layout may sit in unmapped slots
+            if (want <= p.lent_chunk && p.sp->ring_depth() == ring_now && !ov_copied && p.first_now == first &&
                 (fixed_chunk <= 0 || want == p.sp->chunk()))
                 continue;   // its loan covers this (a fixed chunk must be the layout's)
             // the slots the new loan takes again are not refilled first (their experts would be
@@ -300,15 +305,42 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
 bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e) {
     progress_ = progress;
     // the drafter's K/V of each chunk's rows, which the prompt path hands over after the chunk
-    const auto on_chunk = [this](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
+    const auto on_chunk = [this](const float* R_rows_in, int64_t T, int64_t p0, std::string& ce) -> bool {
+        const float* R_rows = R_rows_in;
         std::vector<int32_t> nxt((size_t) T);
         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = ids[(size_t) (p0 + t + 1)];
+        // a layer split's rows sit on the last stage's card, maybe in its cache's elastic tail: VMM memory only that
+        // card may read, and these cards may have no peer access, so the drafter on CUDA0 gets them through pinned host
+        // memory (the prompt path synchronised the stage's stream before this call)
+        if (rt_.multi_gpu && rt_.mtp_on && !rt_.stages.empty()) {
+            const size_t bytes = (size_t) T * (size_t) (rt_.g.hc * rt_.g.n_embd) * sizeof(float);
+            if (bytes > rt_.rows_host_bytes_) {
+                if (rt_.rows_host_ != nullptr) cudaFreeHost(rt_.rows_host_);
+                rt_.rows_host_ = nullptr;
+                rt_.rows_host_bytes_ = 0;
+                if (cudaHostAlloc(&rt_.rows_host_, bytes, cudaHostAllocPortable) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ce = "mtp prefill: pinned memory for the relayed rows refused";
+                    return false;
+                }
+                rt_.rows_host_bytes_ = bytes;
+            }
+            const basalt::core::OnDevice on(rt_.stages.back()->dev);
+            if (cudaMemcpy(rt_.rows_host_, R_rows, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ce = "mtp prefill: copying the rows off the last stage failed";
+                return false;
+            }
+            R_rows = static_cast<const float*>(rt_.rows_host_);
+        }
         // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
         const bool batched = rt_.mtp_on && !rt_.multi_gpu && rt_.sp.draft_kv(rt_.mtp, R_rows, nxt.data(), T, p0, ce);
         if (!ce.empty() || (rt_.mtp_on && !batched && !rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce))) return false;
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
             const int64_t nt = rt_.sp.dflash2_tap_rows(T);
-            if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, p0 + T - nt, nullptr, ce)) return false;
+            if (rt_.df_prompt_host_
+                    ? !rt_.dflash2.commit_host(rt_.df_read_sess, rt_.df_host_[1], (int) nt, p0 + T - nt, ce)
+                    : !rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, p0 + T - nt, nullptr, ce)) return false;
         }
         if (progress_) progress_(p0 + T);
         basalt::core::progress_at("reading the prompt (batched), done up to token", p0 + T);
@@ -319,6 +351,16 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
     head.on_chunk = on_chunk;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
     bool ok = lend(b0 - a0, e, split.chunk, split.head);
+    // KV fitting reserves graph headroom on every split device. A read beside other slots cannot borrow
+    // their free KV growth room, so leave peer allocation disabled in that case.
+    const uint64_t main_reserve = std::max<uint64_t>(256ull << 20,
+        ((uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20) +
+        (uint64_t) std::max<int64_t>(0, rt_.pool_headroom()));
+    const uint64_t tier_reserve = std::max<uint64_t>(main_reserve,
+        (uint64_t) std::max(rt_.o.peer_reserve_mib, 128) << 20);
+    rt_.sp.set_hand_off_reserve(beside_ ? UINT64_MAX : main_reserve);
+    for (auto& st : rt_.stages) st->sp.set_hand_off_reserve(beside_ ? UINT64_MAX : main_reserve);
+    for (auto& st : rt_.pstages) st->sp.set_hand_off_reserve(beside_ ? UINT64_MAX : tier_reserve);
     bool ran = true;
     if (ok) {
         if (split.chunk > 0) ok = read_split(a0, b0, split, ran, e);

@@ -193,6 +193,7 @@ bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
 
 QfnEngine::~QfnEngine() {
     ba_join();
+    if (rows_host_ != nullptr) cudaFreeHost(rows_host_);
     {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
@@ -207,6 +208,14 @@ QfnEngine::~QfnEngine() {
         const basalt::core::OnDevice on(st->dev);
         (void) cudaDeviceSynchronize();
     }
+    for (auto& st : pstages) {
+        const basalt::core::OnDevice on(st->dev);
+        (void) cudaDeviceSynchronize();
+    }
+    for (float*& p : df_host_) {
+        if (p != nullptr) cudaFreeHost(p);
+        p = nullptr;
+    }
     for (PfPart& p : pf_parts) {   // a read beside the decoding slots that ended with its own memory still held
         if (p.own == nullptr) continue;
         const basalt::core::OnDevice on(p.dev);
@@ -218,10 +227,21 @@ QfnEngine::~QfnEngine() {
     for (float* hh : hand_hosts)
         if (hh != nullptr) cudaFreeHost(hh);
     hand_hosts.clear();
-    if (hb_host != nullptr) { cudaFreeHost(hb_host); hb_host = nullptr; }
+    for (const auto& [dev, p] : hand_devices) {
+        const basalt::core::OnDevice on(dev);
+        cudaFree(p);
+    }
+    hand_devices.clear();
+    if (hand_b_device != nullptr) {
+        const basalt::core::OnDevice on(hand_b_device_id);
+        cudaFree(hand_b_device);
+        hand_b_device = nullptr;
+    }
+    if (hand_b_host != nullptr) { cudaFreeHost(hand_b_host); hand_b_host = nullptr; }
     if (d_hist != nullptr) {
         const basalt::core::OnDevice on_h(hist_dev >= 0 ? hist_dev : 0);
         cudaFree(d_hist);
+        if (d_hist_b != nullptr) { cudaFree(d_hist_b); d_hist_b = nullptr; }
         d_hist = nullptr;
     }
     for (auto& [d, p] : fixed_res_d) {

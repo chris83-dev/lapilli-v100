@@ -74,7 +74,7 @@ bool NativeHead::plan_bytes(const std::vector<std::string>& shards, uint64_t& ou
     }
 }
 
-bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err, bool drafts) {
+bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err, bool drafts, bool raw) {
     if (loaded()) { err = "native head is already loaded"; return false; }
     if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
         err = "native head requires positive int32 dimensions and whole 256-value rows";
@@ -127,6 +127,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
         drafts_ = drafts;
+        raw_ = raw;
         // the verify head's 2-bit copy (packed by finish(); without it the exact head runs), held now with the rows
         if (type_ == 14 && basalt::kernels::q6k_vhead_supported((int) n_in, (int) n_out, 1)) {
             if (cudaMalloc(&vproxy_, basalt::kernels::q6k_vproxy_bytes(n_out)) != cudaSuccess) vproxy_ = nullptr;
@@ -162,7 +163,7 @@ bool NativeHead::finish(std::string& err) {
         }
     }
     // a Q8_0 head in bit planes, rewritten in place: the same bytes per row, read by every kernel of this head
-    if (type_ == 8 && basalt::kernels::q80p_supported(n_in_, 1)) {
+    if (!raw_ && type_ == 8 && basalt::kernels::q80p_supported(n_in_, 1)) {
         basalt::kernels::q80p_pack(weights_, n_out_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) {
             err = "native head: the bit planes failed";

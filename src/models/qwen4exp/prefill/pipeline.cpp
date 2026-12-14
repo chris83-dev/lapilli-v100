@@ -3,7 +3,9 @@
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/host_plan.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include <exception>
 #include <string>
 
 namespace basalt::prefill {
@@ -51,8 +53,38 @@ bool Prefill::drain_pipeline(std::string& err) {
 
     return ok;
 }
+void Prefill::wait_pipeline() {
+    if (next_run_.valid()) {
+        try { (void) next_run_.get(); } catch (...) {}
+    }
+    if (next_ != nullptr) next_->wait_pipeline();
+}
+
+
+void Prefill::release_peer_handoffs() {
+    Impl& m = *impl_;
+    {
+        const core::OnDevice on(m.device);
+        for (float*& p : m.hand_peer) { if (p) cudaFree(p); p = nullptr; }
+    }
+    m.hand_peer_tried = false;
+    hand_in_peer_ = nullptr;
+    if (next_ != nullptr) next_->release_peer_handoffs();
+}
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+    // Drain and release on exceptions too, after every successor has stopped using its input.
+    const int exceptions = std::uncaught_exceptions();
+    const auto cleanup = [exceptions](Prefill* self) {
+        if (std::uncaught_exceptions() > exceptions) {
+            self->impl_->warm.stop.store(true, std::memory_order_release);
+            self->impl_->warm.pending = false;
+            if (self->impl_->warm.fut.valid()) self->impl_->warm.fut.wait();
+        }
+        self->wait_pipeline();
+        self->release_peer_handoffs();
+    };
+    std::unique_ptr<Prefill, decltype(cleanup)> hand_guard(this, cleanup);
     const bool body_ok = run_impl(tokens, n, pos0, err);
     // the tokens the warm-up reads belong to this request: wait for it once the run that reads them is over
     impl_->warm.pending = false;

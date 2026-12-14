@@ -1130,6 +1130,10 @@ options (see their reports).
   data. The copies go through the host instead. `BASALT_PEER_NO_P2P=0` turns peer access back on, at your own risk. Two users
   run it on with PCIe pairs after a byte-exact test passed on their boards (see koldfrontier's and nkhaooat's reports): run
   such a test before you turn it on.
+  Qwen3.8-Flash-Next layer-split decode windows and prompt chunks can opt into experimental direct peer VRAM activation hand-offs with
+  `BASALT_SPLIT_PEER_HANDOFF=1`, provided the peer access policy also permits them (on Volta, explicitly set
+  `BASALT_PEER_NO_P2P=0` or, if unset, `STRATA_PEER_NO_P2P=0`). Otherwise, or when peer access or memory is unavailable,
+  the hand-offs use pinned host memory. This applies to pipelined windows too and is not a guarantee of reliable transfers.
 - **Server**: the exact resume of a follow-up turn (`--exact-resume`); the adaptive expert tier's moves at fixed points, as
   up to v0.11 (`--adapt-fixed`, off by default); the page's conversations and its gallery kept by the server when asked
   (`/api/conversations/`, `/api/galerie/`); the expert map and the slots' figures on `/metrics` and `/slots`; a request's

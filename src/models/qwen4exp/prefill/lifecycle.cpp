@@ -45,6 +45,7 @@ void Prefill::release() {
         if (impl_->used[i]) { cudaEventDestroy(impl_->used[i]); impl_->used[i] = nullptr; }
     }
     for (int b = 0; b < 2; ++b) {
+        if (impl_->hand_peer[b]) { cudaFree(impl_->hand_peer[b]); impl_->hand_peer[b] = nullptr; }
         if (impl_->hand[b]) { cudaFreeHost(impl_->hand[b]); impl_->hand[b] = nullptr; }
         if (impl_->ple_copied[b]) { cudaEventDestroy(impl_->ple_copied[b]); impl_->ple_copied[b] = nullptr; }
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);

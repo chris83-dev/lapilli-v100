@@ -257,6 +257,18 @@ __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile
         dst[i] = v;
     }
 }
+__global__ void copy_to_peer_visible_kernel(float4* dst, const float4* src, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x)
+        dst[i] = src[i];
+    // A fence in the later signal kernel cannot publish stores made by these threads.
+    __threadfence_system();
+}
+
+__global__ void copy_from_peer_visible_kernel(float* dst, const volatile float* src, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        dst[i] = src[i];
+}
+
 
 // the CPU rows of a verify window, skipping the rows the GPU plan computes itself (the
 // pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
@@ -451,6 +463,25 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     copy_from_mapped_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4);
     check_launch("copy_from_mapped");
 }
+void copy_to_peer_visible(float* dst, const float* src, int64_t n, void* stream) {
+    if (n <= 0) return;
+    if ((n & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        basalt::log::error("basalt", "copy_to_peer_visible: n and pointers must be 16-byte aligned");
+        std::exit(1);
+    }
+    const int64_t n4 = n / 4;
+    const int blocks = (int) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
+    copy_to_peer_visible_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const float4*) src, n4);
+    check_launch("copy_to_peer_visible");
+}
+
+void copy_from_peer_visible(float* dst, const float* src, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const int blocks = (int) ((n + 255) / 256 < 64 ? (n + 255) / 256 : 64);
+    copy_from_peer_visible_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(dst, src, n);
+    check_launch("copy_from_peer_visible");
+}
+
 
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                         const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,

@@ -137,6 +137,10 @@ struct Prefill::Impl {
     int device = -1;
     float* hand[2] = {};
     int64_t hand_rows = 0;                   // the rows each hand-off buffer holds
+    float* hand_peer[2] = {};               // producer-owned chunk slots, separate from the host draft relay
+    bool hand_peer_tried = false;
+    int hand_peer_logged = -1;
+    int hand_peer_logged_dst = -1;
     // the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;
     std::vector<int32_t> tok_host;

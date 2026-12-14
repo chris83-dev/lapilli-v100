@@ -33,6 +33,11 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     return prefill_cur(R_rows, next_tokens, n, cell0, err);
 }
 
+bool MtpDrafter::prefill_store(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
+    if (!use_store(id, err)) return false;
+    return prefill_cur(R_rows, next_tokens, n, cell0, err);
+}
+
 bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
     const OnDevice on_device(device_);
     note_cells(cell0, cell0 + n);
@@ -85,9 +90,9 @@ bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, in
                 if (blk0 < 0 || c + T > blk0 + kRelayRows) {
                     blk0 = c;
                     const int64_t nb = std::min<int64_t>(kRelayRows, n - c);
-                    if (cudaMemcpyAsync(relay_, R_rows + (size_t) c * HCN, (size_t) nb * HCN * sizeof(float),
-                                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-                        err = "mtp prefill: relaying the rows failed";
+                    if (const cudaError_t re = cudaMemcpyAsync(relay_, R_rows + (size_t) c * HCN, (size_t) nb * HCN * sizeof(float),
+                                                               cudaMemcpyDefault, cs_); re != cudaSuccess) {   // (or pinned host rows)
+                        err = std::string("mtp prefill: relaying the rows failed: ") + cudaGetErrorString(re);
                         return false;
                     }
                 }

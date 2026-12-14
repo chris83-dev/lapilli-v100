@@ -193,6 +193,7 @@ bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
 
 QfnEngine::~QfnEngine() {
     ba_join();
+    if (rows_host_ != nullptr) cudaFreeHost(rows_host_);
     {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);

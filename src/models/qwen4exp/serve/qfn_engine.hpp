@@ -372,6 +372,10 @@ private:
     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
     int64_t vis_attached_tokens = 0;
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
+    // the stage sides' counterpart of vram_evicted, one per stage (stages[k - 1]); sized once by init_slots (kv_side() hands out pointers into it)
+    std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_evicted{};
+    void* rows_host_ = nullptr;      // a layer split: pinned host bounce of the last stage's rows to the MTP drafter on CUDA0
+    size_t rows_host_bytes_ = 0;
     int64_t chunk_full{};
     int64_t kKvGrowCells{};
     static constexpr int64_t kKvWindowCells = 2* basalt::kernels::kVerifySegMaxT + 64;   // a decoding session's next window
@@ -461,11 +465,26 @@ private:
     bool xq_drain();
     void save_profile(const char* why);
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
-    int32_t loan_plan(int64_t live, int64_t& chunk);
+    int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);
     void relend();
     bool home_given_up(int64_t live, std::string& e);
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr);
     int64_t cache_floor_slots();
+    /// An elastic KV side: CUDA0's cache (idx 0, dev -1: no device switch) or a layer split stage's cache on its device
+    struct KvSide {
+        basalt::core::ExpertCache* cache = nullptr;
+        int dev = -1;
+        int64_t lb = 0, le = 0;   ///< the layers whose experts this cache holds
+        std::vector<std::pair<int32_t, int32_t>>* evicted = nullptr;
+        int idx = 0;              ///< side 0 is CUDA0, k >= 1 is stages[k - 1]
+    };
+    KvSide kv_side(int k);
+    int64_t cache_floor_slots_side(const KvSide& sd);
+    int64_t kv_ceiling_side(const KvSide& sd);
+    bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
+    bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
+    bool cache_regrow_side(const KvSide& sd, std::string& e);
+    bool graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e);
     int64_t kv_ceiling();
     void kv_ceiling_note();
     bool move_routed_below(int64_t first, const char* why, std::string& e,

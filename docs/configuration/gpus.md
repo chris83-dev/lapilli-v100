@@ -141,6 +141,14 @@ model's experts or caches.
   the first card starts window K+1 on the guess that K is accepted whole while the second card verifies K; a guess that fails puts the
   first card's state back and runs the window again, so the text is the same either way (`pipelined windows: N launched, M held` per
   request).
+  With two cards and two or more running slots, Flash-Next and Qwen4 can instead overlap two groups of batch windows:
+  the first card works on one group while the second card works on the other. This is automatic for an MTP server when
+  both cards hold every expert of their layers, the slots' KV is resident, and the required window graphs fit. It is
+  unavailable with `--adapt-fixed` or a DFlash drafter. A prompt read or expert swap can pause the overlap.
+  Enabling vision does not prevent text-only slots from using it; a round containing a slot with image positions runs
+  without the overlap, and text-only rounds can use it again. If elastic KV needs room that requires an expert-cache
+  shrink, the second batch chain gives its VRAM back when it is safe to do so; the overlap then stays off until restart.
+  The `basalt batch` log reports the pipeline state and the number of pipelined windows.
 - **Hy4-flash:** two cards divide the layers (dense weights, KV caches, and one expert tier per card) over one shared CPU expert pool,
   including with several slots. On two equal-sized, equal-speed smaller cards (such as two 16 GB Blackwell cards), splitting raises
   per-layer expert VRAM residency and can beat `peer` on decode; on strongly asymmetric pairs (such as a 32 GB main card with a 16 GB

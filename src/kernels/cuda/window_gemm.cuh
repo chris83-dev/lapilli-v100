@@ -93,9 +93,18 @@ __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     return h;
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    const float a0 = __bfloat162float(__ushort_as_bfloat16((unsigned short) a));
+    const float a1 = __bfloat162float(__ushort_as_bfloat16((unsigned short) (a >> 16)));
+    const float b0 = __bfloat162float(__ushort_as_bfloat16((unsigned short) b));
+    const float b1 = __bfloat162float(__ushort_as_bfloat16((unsigned short) (b >> 16)));
+    return (unsigned) __bfloat16_as_ushort(__float2bfloat16_rn(a0 * b0)) |
+           ((unsigned) __bfloat16_as_ushort(__float2bfloat16_rn(a1 * b1)) << 16);
+#else
     unsigned d;
     BASALT_SM100_ASM("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
     return d;
+#endif
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     uint4 v;

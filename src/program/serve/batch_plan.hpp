@@ -262,7 +262,8 @@ private:
 class RoundArms {
 public:
     static constexpr int kRun = 4, kMinSamples = 2, kRefreshRuns = 32, kBackoffMax = 8;
-    RoundArms() {
+    RoundArms() : RoundArms(kRun) {}
+    explicit RoundArms(int run_length) : run_length_(run_length) {
         for (int k = 0; k < GroupPolicy::kClasses; ++k) due_[k] = wait_[k] = kRefreshRuns;
     }
     /// Whether this round of `slots` running slots takes arm 0.
@@ -272,7 +273,7 @@ public:
             return true;
         }
         const int key = GroupPolicy::klass(slots);
-        if (key != key_ || ++run_ >= kRun) {
+        if (key != key_ || ++run_ >= run_length_) {
             if (retry_) {   // the retried arm's run ended: clearly behind, the next retry waits longer
                 const double best = value_[key_][1 - arm_];
                 wait_[key_] = best > 0.0 && value_[key_][arm_] < best * (1.0 - kClear) ? std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax)
@@ -319,6 +320,7 @@ private:
     }
     double value_[GroupPolicy::kClasses][2] = {};
     int n_[GroupPolicy::kClasses][2] = {};
+    int run_length_;
     int key_ = -1, arm_ = 0, run_ = 0;
     int64_t runs_[GroupPolicy::kClasses] = {};   ///< the class's runs, its next retry and the wait before the one after
     int64_t due_[GroupPolicy::kClasses], wait_[GroupPolicy::kClasses];
@@ -330,6 +332,8 @@ private:
 /// (one pass for every slot or one slot at a time).  A lone slot always drafts (the solo loop's rule).
 class SpecPolicy : public RoundArms {
 public:
+    SpecPolicy() = default;
+    explicit SpecPolicy(int run_length) : RoundArms(run_length) {}
     bool draft(int slots) { return first(slots); }
 };
 

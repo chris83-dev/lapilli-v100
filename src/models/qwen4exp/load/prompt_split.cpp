@@ -1,5 +1,6 @@
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "../serve/admission.hpp"
 #include "context.hpp"
 
 #include "basalt/artifact/dequant.hpp"
@@ -168,8 +169,9 @@ int prompt_split(Context& context) {
             sp0.why = why;
             return sp0;
         }
-        if (schunk < 4096) {
-            std::snprintf(why, sizeof why, "chunks of %lld tokens, below the 4096 minimum", (long long) schunk);
+        if (schunk < serve::kSplitMinChunk) {
+            std::snprintf(why, sizeof why, "chunks of %lld tokens, below the %lld minimum", (long long) schunk,
+                          (long long) serve::kSplitMinChunk);
             sp0.why = why;
             return sp0;
         }
@@ -275,7 +277,10 @@ int prompt_split(Context& context) {
                 // staging rings) takes the RAM held for it before the RAM copy and leaves the reserve free: without the
                 // room the split is off
                 const int64_t hand_rows = basalt::prefill::split_hand_rows(read_cap(), finite_draft_rows);
-                const uint64_t need = images + (uint64_t) pstages.size() * (256ull << 20) +
+                const uint64_t tap_bytes = *context.df_on
+                    ? (uint64_t) basalt::core::Dflash2Drafter::kTapRows * (uint64_t) context.dflash2->tap_ld() * sizeof(float)
+                    : 0;
+                const uint64_t need = images + (uint64_t) pstages.size() * (256ull << 20) + tap_bytes +
                                       2ull * (uint64_t) pstages.size() * (uint64_t) hand_rows * (uint64_t) (g.hc * g.n_embd) *
                                           sizeof(float);
                 const uint64_t keep = basalt::platform::ram_reserve();

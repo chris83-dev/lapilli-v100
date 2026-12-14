@@ -136,6 +136,10 @@ public:
     /// Context: tap rows [row0, row0 + n) of `lane` are positions pos .. pos + n - 1 of session `sess`.  Lane 1 runs on the
     /// drafter's own stream and returns once it has run.
     bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
+    /// Upload pinned prompt taps on the prompt lane's own stream, then commit them before returning.
+    bool commit_host(int sess, const float* taps, int n, int64_t pos, std::string& err);
+    /// Upload a split window's pinned taps to lane 0; the host buffer is reusable on return.
+    bool upload_window_host(const float* taps, int n, cudaStream_t stream, std::string& err);
     /// A batch window's context on lane 0 at once: slot i's tap rows [row0[i], row0[i] + n[i]) are positions pos[i] ..
     /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
     /// same as `commit` slot by slot), then each slot's rows into its rings.
@@ -168,6 +172,7 @@ private:
     void log_held(const Dflash2HeadBuffers& head) const;   // the bytes held against the plan with `head`
 
     Dflash2Config c_;
+    int device_ = -1;         // the device owning the streams, tap lanes and weights
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
     std::vector<void*> allocs_;
     uint64_t held_ = 0;      // the bytes of allocs_

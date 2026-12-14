@@ -104,7 +104,10 @@ int main() {
     }
     // give back down to 10000: the VRAM back, the first cells as they were
     const size_t mid = free_vram();
+    const uint64_t mapped_before = a.mapped_bytes();
+    const uint64_t predicted = a.unmap_bytes(10000);
     if (!a.unmap(10000, err) || a.cells() != c0) return fail("unmap", err);
+    if (mapped_before - a.mapped_bytes() != predicted || a.unmap_bytes(10000) != 0) return fail("unmap byte prediction");
     if (free_vram() - mid + (4u << 20) < add) return fail("VRAM not given back");
     for (size_t i = 0; i < page_bytes.size(); ++i)
         if (!all(a.array(i), (uint64_t) c0 / kPage * page_bytes[i], (uint8_t) (i + 1))) return fail("kept after unmap");

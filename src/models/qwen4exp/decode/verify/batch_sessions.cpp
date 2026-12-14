@@ -130,6 +130,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         }
     }
     slots_ = slots;
+    // Slot resets may update one offset while another slot's stage reads this table. Never resize it during serving.
+    slot_rope_off_.resize(slots.size(), 0);
     batch_dm_ = dm_ != nullptr;
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
     basalt::log::info("basalt verify", "batch windows of up to %lld sequences (layers [%lld, %lld))%s", (long long) S,

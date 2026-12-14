@@ -451,8 +451,6 @@ def convert(a) -> None:
     for p in side:
         if not p.is_file():
             die(f"missing input: {p}")
-    if a.draft_vocab and not a.mtp_source:
-        die("--draft-vocab needs --mtp-source")
     if a.mtp_dense and not a.mtp_source:
         die("--mtp-dense needs --mtp-source")
 
@@ -470,6 +468,9 @@ def convert(a) -> None:
             kv.setdefault(k, v)
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}
         mtp_ids = arch.mtp_layers(kv)
+        kv = arch.main_kv(kv, mtp_ids)
+        if a.draft_vocab and not a.mtp_source and not mtp_ids:
+            raise S.ConvertError("--draft-vocab needs --mtp-source or an MTP layer in the GGUF")
         in_mtp = lambda n: (m := re.match(r"blk\.(\d+)\.", n)) is not None and int(m.group(1)) in mtp_ids
         mtp_gguf = None
         if mtp_ids:
@@ -584,6 +585,8 @@ def convert(a) -> None:
                 job.bytes("mtp/dense.index", m_dense.index_text())
                 job.chunks("mtp/experts", m_experts.chunks(), m_experts.total)
                 job.bytes("mtp/experts.layout", m_experts.layout_text())
+                if draft_vocab is not None:
+                    job.bytes("mtp/draft_vocab", draft_vocab)
             if mtp is not None:
                 job.chunks("mtp/dense", mtp.dense_chunks())
                 job.bytes("mtp/dense.index", mtp.dense_index())

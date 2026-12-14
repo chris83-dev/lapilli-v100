@@ -39,9 +39,28 @@ NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
 class Qwen4Exp(Arch):
     name = "qwen4exp"
     form_table = FORM
-    # the PLE table comes from the `gguf` section, never the dense pool
+    # The PLE table comes from the `gguf` section, never the dense pool.
     not_in_dense = frozenset({"per_layer_token_embd.weight"})
     sampling_kv = {"general.sampling.temp": 1.0, "general.sampling.top_p": 0.95, "general.sampling.top_k": 20}
+
+    # The final block(s) are the GGUF's next-n drafter layers.
+    def mtp_layers(self, kv):
+        n = int(kv.get("qwen4exp.block_count", 0))
+        k = int(kv.get("qwen4exp.nextn_predict_layers", 0))
+        return list(range(n - k, n)) if k else []
+
+    def main_kv(self, kv, mtp_ids):
+        """The engine reads block_count as the main model's layers, so the drafter's block and its per-layer array entries
+        are dropped; the drafter is recorded in meta.mtp."""
+        if not mtp_ids:
+            return kv
+        n, keep = int(kv["qwen4exp.block_count"]), min(mtp_ids)
+        out = {k: v for k, v in kv.items() if k != "qwen4exp.nextn_predict_layers"}
+        out["qwen4exp.block_count"] = keep
+        for k, v in out.items():
+            if k.startswith("qwen4exp.") and isinstance(v, list) and len(v) == n:
+                out[k] = v[:keep]
+        return out
 
     def native(self, name, type_name):
         return self.form_of(name) is None or (re.fullmatch(r"blk\.\d+\.ple_key\.weight", name) is not None and type_name in NATIVE_PLE_KEY)

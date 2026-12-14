@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/host_plan.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -24,6 +25,16 @@ int resident_plan(Context& context) {
     auto& peer = *context.peer;
     auto& drive = *context.drive;
     auto& d_res = *context.d_res;
+    // Split taps are pinned after the RAM tier is sized. Hold both independent lanes before that sizing.
+    if (o.serve && *context.df_on) {
+        const size_t ld = (size_t) context.dflash2->tap_ld();
+        const bool layer_split = !context.split_devs->empty();
+        if ((layer_split || *context.split_want) &&
+            !basalt::core::host_plan((size_t) basalt::core::Dflash2Drafter::kTapRows * ld * sizeof(float)))
+            return fatal_start_error("out of host memory for DFlash split prompt taps");
+        if (layer_split && !basalt::core::host_plan((size_t) basalt::kernels::kVerifyMaxT * ld * sizeof(float)))
+            return fatal_start_error("out of host memory for DFlash split window taps");
+    }
 
     if (g.dense()) {
         // No experts: no RAM copy, pool of expert workers, loans or peers.  What the later stages read is set to its empty value.

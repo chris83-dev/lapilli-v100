@@ -5,6 +5,7 @@
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/host_plan.hpp"
 
 #include <cstdlib>   // getenv
 
@@ -60,7 +61,7 @@ int QfnEngine::init_verify() {
 
     n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
-    pipe_on = pipe_want && n_stages == 2;
+    pipe_on = pipe_want && n_stages == 2 && !df_on;
 
     if (n_stages > 1) {
         const size_t hb = (size_t) basalt::kernels::kVerifyMaxT *
@@ -171,13 +172,35 @@ int QfnEngine::init_verify() {
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}), err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
-        (df_on && !dflash2.bind(&native_head, n_vocab, err))) {
+        (df_on && !dflash2.bind(multi_gpu ? &mtp_head : &native_head, n_vocab, err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
     }
-    if (df_on) {   // the windows and the prompt chunks write the block drafter's taps
-        ver.set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
-        sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+    if (df_on) {
+        const auto& targets = dflash2.config().targets;
+        const int64_t ld = dflash2.tap_ld();
+        if (n_stages > 1 || split_ready) {
+            const size_t bytes = (size_t) basalt::core::Dflash2Drafter::kTapRows * (size_t) ld * sizeof(float);
+            if (basalt::core::host_alloc((void**) &df_host_[1], bytes, cudaHostAllocPortable) != cudaSuccess ||
+                (n_stages > 1 && basalt::core::host_alloc((void**) &df_host_[0],
+                    (size_t) basalt::kernels::kVerifyMaxT * (size_t) ld * sizeof(float),
+                    cudaHostAllocPortable) != cudaSuccess)) {
+                basalt::log::error("basalt serve", "dflash2: pinned split tap buffers could not be allocated");
+                return 1;
+            }
+        }
+        if (n_stages > 1) {
+            for (int st = 0; st < n_stages; ++st)
+                stage_ver(st).set_dflash2_taps(df_host_[0], ld, targets, true);
+        } else {
+            ver.set_dflash2_taps(dflash2.taps(0), ld, targets);
+        }
+        df_prompt_host_ = multi_gpu;
+        sp.set_dflash2_taps(df_prompt_host_ ? df_host_[1] : dflash2.taps(1), ld,
+                            basalt::core::Dflash2Drafter::kTapRows, targets, df_prompt_host_);
+        if (df_prompt_host_)
+            for (auto& st : stages)
+                st->sp.set_dflash2_taps(df_host_[1], ld, basalt::core::Dflash2Drafter::kTapRows, targets, true);
     }
     if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}), err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
@@ -200,6 +223,12 @@ int QfnEngine::init_verify() {
     for (int st = 0; st < n_stages && n_stages > 1; ++st) {
         split_drive.plan[st] = stage_ver(st).plan_sink();
         if (pipe_on) split_drive_b.plan[st] = stage_verb(st).plan_sink();
+    }
+    // each stage's verifier takes its own side's graph room (side st = stage st, its card's cache)
+    for (int st = 1; st < n_stages; ++st) {
+        const int side = st;
+        stage_ver(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
+        if (pipe_on) stage_verb(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
     }
     // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
     win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;

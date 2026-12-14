@@ -389,10 +389,11 @@ public:
     void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
     /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
     /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
-    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
+    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers, bool host = false) {
         df_taps_ = taps;
         df_ld_ = ld;
         df_layers_ = std::move(layers);
+        df_taps_host_ = host;
     }
     static uint64_t pair_snapshot_bytes(const ModelGeometry& g, const SessionState& ss, int64_t lb, int64_t le);
     /// `guess` runs once this window's stage 0 has served its last ring: it writes the next window's tokens to `tokb` and
@@ -482,6 +483,7 @@ private:
     void* pair_snap_ = nullptr;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
+    bool df_taps_host_ = false;
     std::vector<int> df_layers_;
     cudaEvent_t wait_ev_ = nullptr;
     cudaEvent_t ev_opt_ = nullptr;         ///< recorded behind an optimistic commit

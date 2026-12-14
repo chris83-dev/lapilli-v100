@@ -123,6 +123,11 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
             const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
             sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
         }
+        if (rt.n_stages > 1) {
+            int rows = 0;
+            for (int i = 0; i < n; ++i) rows = std::max(rows, r0[i] + nn[i]);
+            if (!rt.dflash2.upload_window_host(rt.df_host_[0], rows, rt.ver.stream(), err)) return {Status::Error, err};
+        }
         if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
     }
     const Clock::time_point c0 = Clock::now();

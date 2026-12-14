@@ -39,7 +39,24 @@ int layer_plan(Context& context) {
     // already made before a stage's cache is sized, so what has to be held back here is the windows and, on those
     // stages, the drafter and the head.
     const int64_t kWindowMib = 96;       // the verify windows, with margin
-    const int64_t kDrafterMib = 1000;    // the MTP drafter and its copy of the head, on the first stage
+    int64_t drafter_mib = 1000;         // MTP and its head copy
+    if ((multi_gpu || *context.split_same) && !o.dflash2.empty() && o.spec >= 2) {
+        const auto& srcs = *context.srcs;
+        basalt::core::Dflash2Config dc;
+        uint64_t head_bytes = 0;
+        int head_type = -1;
+        int64_t head_rows = 0;
+        if (!basalt::core::Dflash2Config::from_meta(context.model_file->meta(), g, srcs.dflash2.bytes, dc, err) ||
+            !basalt::core::NativeHead::plan_bytes(o.native_shards, head_bytes, head_type, head_rows, err))
+            return fatal_start_error(err);
+        const auto wf = basalt::core::dflash2_weights_of(o.dflash2_weights);
+        const uint64_t list_bytes = srcs.mtp_draft_vocab.empty() ? 0 : srcs.mtp_draft_vocab.size();
+        const uint64_t df_bytes = basalt::core::Dflash2Drafter::plan_bytes(
+            dc, g, std::max(o.batch, 1), srcs.dflash2.bytes, wf,
+            basalt::core::Dflash2Drafter::scratch(dc, g.n_embd, wf),
+            basalt::core::Dflash2HeadBuffers::of(head_type, head_rows, g.n_embd, dc.block, list_bytes));
+        drafter_mib = (int64_t) ((df_bytes + head_bytes + (1ull << 20) - 1) >> 20);
+    }
     const int64_t kHeadMib = 600;        // the head, on the last stage
     auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
         const basalt::core::OnDevice on(dev);
@@ -62,9 +79,11 @@ int layer_plan(Context& context) {
         in.skip = &skip;
         in.g = &g;
         in.k = K;
-        in.max_context = o.max_context;
+        // the cut counts each session at the elastic KV's base cells when that is on (approximate: the rest is the tail)
+        const int64_t kv_cells = elastic_kv_floor(context);
+        in.max_context = kv_cells > 0 ? kv_cells : o.max_context;
         in.room = [&, ns](size_t i) -> uint64_t {
-            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? kDrafterMib : i + 1 == ns ? kHeadMib : 0);
+            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? drafter_mib : i + 1 == ns ? kHeadMib : 0);
         };
         in.split_at = &split_at;
         in.split_devs = &split_devs;

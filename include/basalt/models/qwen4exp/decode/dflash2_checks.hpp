@@ -29,10 +29,9 @@ inline bool dflash2_roundable(int64_t rows, int64_t K, int chunk, bool nvfp4) {
     return rows > 0 && K > 0 && chunk > 0 && K % chunk == 0 && (!nvfp4 || kernels::nvfp4p::fits(rows, K));
 }
 
-/// Whether a target layer index from the pack is a non-negative integer whose next layer is in a model of `n_layers`,
-/// checked on the parsed magnitude before it is narrowed.
+/// Whether a target layer index from the pack is in the model, checked before narrowing.
 inline bool dflash2_target_ok(const Json& x, int64_t n_layers) {
-    return x.type == Json::Type::Int && !x.neg && n_layers > 1 && x.u < (uint64_t) (n_layers - 1);
+    return x.type == Json::Type::Int && !x.neg && n_layers > 0 && x.u < (uint64_t) n_layers;
 }
 
 /// The most rows a drafter projection, a convolution or the selector may have, and the most positions its window may

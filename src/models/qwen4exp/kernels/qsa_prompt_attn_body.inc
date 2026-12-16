@@ -1361,7 +1361,7 @@ bool launch70(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
 // true when the current card is a Volta (sm_70 to sm_74) and BASALT_PA_V70 is not 0 (BASALT_PA_V70=0 falls back to the
 // generic kernel without recompiling); the variable is read once, the compute capability once per card (a layer split can
 // mix cards)
-bool volta_device() {
+bool volta_device(bool sm70_only = false) {
     static const bool off = [] {
         const char* e = std::getenv("BASALT_PA_V70");
         return e != nullptr && e[0] == '0';
@@ -1384,7 +1384,7 @@ bool volta_device() {
         c = 10 * major + minor;
         cc[dev].store(c, std::memory_order_release);
     }
-    return c >= 70 && c < 75;
+    return sm70_only ? c == 70 : c >= 70 && c < 75;
 }
 
 }  // namespace

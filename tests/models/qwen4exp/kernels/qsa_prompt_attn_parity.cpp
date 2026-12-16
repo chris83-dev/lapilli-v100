@@ -13,6 +13,8 @@
 //      path's `gate_attn`;
 // then times both over a prompt chunk (the old one in batches of 32, as src/models/qwen4exp/prefill/qsa.cpp calls it).
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
+// Append a3b for INT8-only 16-head parity and timings against the original Volta prompt kernel.
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
@@ -31,6 +33,7 @@
 #include <vector>
 
 namespace k = basalt::kernels;
+namespace model = basalt::models::qwen4exp;
 
 namespace {
 void ck(cudaError_t e, const char* w) {
@@ -67,7 +70,9 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
             return 0;
         }
     }
-    const k::QsaShapes s = k::qsa_real_shapes();
+    const bool a3b = model::shape_index() == model::kA3bShape;
+    k::QsaShapes s = k::qsa_real_shapes();
+    if (a3b) s.n_head = model::kA3b.heads;
     const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
     const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
     std::mt19937 rng(1234 + fmt);
@@ -116,6 +121,9 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         const int64_t pos = ctx - nq + i, nkv = pos + 1;
         const int64_t w = k::qsa_selection_width(nkv, s);
         int32_t* sel = ids.data() + i * cap;
+        steps[i * k::kStepCount + k::kStepPos] = (int32_t) pos;
+        steps[i * k::kStepCount + k::kStepNKv] = (int32_t) nkv;
+        steps[i * k::kStepCount + k::kStepNBid] = (int32_t) (nkv / s.idx_block);
         steps[i * k::kStepCount + k::kStepWidth] = (int32_t) w;
         if (w == nkv) {
             for (int64_t c = 0; c < w; ++c) sel[c] = (int32_t) c;
@@ -238,6 +246,24 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     cudaEventRecord(e1);
     ck(cudaEventSynchronize(e1), "time");
     cudaEventElapsedTime(&ms_new, e0, e1);
+    bool volta_same = true;
+    if (a3b) {
+        // MoE still uses the original G=8 Volta kernel, with the same attention geometry as A3B.
+        model::active_shape_index_ref() = model::kMoeShape;
+        new_run();
+        ck(cudaEventRecord(e0), "reference start");
+        for (int r = 0; r < reps; ++r) new_run();
+        ck(cudaEventRecord(e1), "reference end");
+        ck(cudaEventSynchronize(e1), "reference time");
+        float ms_v70 = 0;
+        ck(cudaEventElapsedTime(&ms_v70, e0, e1), "reference elapsed");
+        ck(cudaMemcpy(o.data(), d_new, o.size() * 4, cudaMemcpyDeviceToHost), "reference down");
+        volta_same = std::memcmp(o.data(), nw.data(), nw.size() * 4) == 0;
+        std::printf("A3B INT8: original Volta %.4f ms, candidate %.4f ms, bitwise %s\n",
+                    ms_v70 / reps, ms_new / reps, volta_same ? "yes" : "NO");
+        model::active_shape_index_ref() = model::kA3bShape;
+        new_run();
+    }
     // 3. batch independence: queries [at, at + m) computed as their own batch, at offsets off the kernel's tile
     // grid, a batch of one, and the chunk's tail
     bool same = true;
@@ -285,7 +311,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         cudaFree((void*) d_qf); cudaFree(d_a); cudaFree(d_b);
     }
     const bool ok1 = fmt <= 1 ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
-    const bool ok2 = (fmt <= 1 ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same;
+    const bool ok2 = (fmt <= 1 ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same && volta_same;
     std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
                 "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx)\n",
                 ok1 && ok2 ? "PASS" : "FAIL", fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16", (long long) ctx, (long long) nq, err_old,
@@ -309,6 +335,14 @@ int main(int argc, char** argv) {
     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
     int fails = 0;
+    if (argc > 4 && std::strcmp(argv[4], "a3b") == 0) {
+        if (!v100()) return 77;
+        model::active_shape_index_ref() = model::kA3bShape;
+        fails += run(1, ctx, nq, reps);
+        fails += run(1, 67, 67, reps);       // adjacent groups with widths 1..67, crossing 32-cell boundaries
+        fails += run(1, 2111, 127, reps);    // identity to sparse, partially populated last chunk
+        return fails ? 1 : 0;
+    }
     fails += run(1, ctx, nq, reps);
     fails += run(0, ctx, nq, reps);   // FP16 KV
     fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)

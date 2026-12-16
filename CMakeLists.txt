@@ -908,6 +908,8 @@ if(BUILD_TESTING)
   target_link_libraries(qsa_prompt_attn_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill CUDA::cudart)
   basalt_gpu_test(NAME qsa_prompt_attn_parity COMMAND qsa_prompt_attn_parity 32768 2048 1)
   set_tests_properties(qsa_prompt_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  basalt_gpu_test(NAME qsa_prompt_attn_v70_a3b COMMAND qsa_prompt_attn_parity 16384 129 1 a3b)
+  set_tests_properties(qsa_prompt_attn_v70_a3b PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 # the top-k's active-block bound against
 # the capacity rule, selected ids bitwise

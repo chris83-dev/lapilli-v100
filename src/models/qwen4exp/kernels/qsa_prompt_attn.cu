@@ -44,12 +44,26 @@ static_assert(kShapeCount == 3, "each shape runs a copy of this file's code belo
 #undef Q4_SHAPE
 // Qwen4-35B-A3B's query heads is Qwen4-MoE's: it runs that copy
 static_assert(kA3b.heads == kMoe.heads, "the copy kA3bShape dispatches to has its query heads");
+#include "qsa_prompt_attn_a3b.inc"
 
 // the entry points, to the active shape's copy
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     switch (shape_index()) {
         case kMoeShape: return q4_moe::qsa_prompt_attn_batch(q, pools, ids, steps, cap, s, attn, n_q, stream);
-        case kA3bShape: return q4_moe::qsa_prompt_attn_batch(q, pools, ids, steps, cap, s, attn, n_q, stream);
+        case kA3bShape: {
+            static const bool enabled = [] {
+                const char* e = std::getenv("BASALT_PA_V70_A3B");
+                return !e || e[0] != '0';
+            }();
+            if (enabled && n_q > 0 && n_q <= INT_MAX && s.head_dim == 256 && s.n_head == 16 && s.n_head_kv == 2 &&
+                cap > 0 && ids && steps && pools.page_table && pools.k_q && pools.v_q && pools.k_scale && pools.v_scale &&
+                !pools.k_q80 && !pools.k_q4 && !pools.v_q4 && q4_moe::volta_device(true)) {
+                q4_moe::launch_a3b(q, pools, ids, steps, (int) cap, (int) s.page_size, attn, (int) n_q,
+                                   (cudaStream_t) stream);
+                return true;
+            }
+            return q4_moe::qsa_prompt_attn_batch(q, pools, ids, steps, cap, s, attn, n_q, stream);
+        }
         default: return q4_flash::qsa_prompt_attn_batch(q, pools, ids, steps, cap, s, attn, n_q, stream);
     }
 }

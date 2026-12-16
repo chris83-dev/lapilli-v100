@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "volta_dense.hpp"
 #include <algorithm>
 #include <string>
 
@@ -20,6 +21,9 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
+    // This choice is constant across all halves of the chunk: a fused
+    // write prepares the next half's activation before it is entered.
+    const bool images = volta::enabled() && m.gemm.scratch_elems() >= D * LR;
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -28,10 +32,23 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                               *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
         if (!wn || !wd || !wu || !wi) return false;
-        if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
+        if (!normed) {
+            if (images) volta::norm(m.R, nullptr, nullptr, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
+            else gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
+        }
         normed = false;
-        if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
-        gr_silu(m.lo, m.lo16, T, m.cs);
+        if (images) {
+            if (wd->kind != core::WeightKind::Bf16InF32 || !wd->data || wd->ne0 != D || wd->ne1 != LR ||
+                wi->kind != core::WeightKind::Bf16InF32 || !wi->data || wi->ne0 != D || wi->ne1 != HC) {
+                err = "prefill: expected resident BF16 HC down and inject matrices";
+                return false;
+            }
+            volta::project(m.gemm, m.xn16, (const uint16_t*) wd->data, m.lo, T, LR, D);
+            volta::silu(m.lo, m.lo16, T, m.cs);
+        } else {
+            if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
+            gr_silu(m.lo, m.lo16, T, m.cs);
+        }
         if (wu->kind != core::WeightKind::Bf16InF32 || !wu->data || wu->ne1 != D || wu->ne0 != LR) {
             err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
             return false;
@@ -41,8 +58,17 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         int tap = -1;
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
-        up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
-               half == 0 && tap < 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+        float* out = half == 0 && tap < 0 ? nullptr : m.mixed;
+        // bo is dead from the previous residual write until the attention
+        // output / peer sums, after the indexer, gates or router projections.
+        auto* image = images ? (uint16_t*) m.bo : nullptr;
+        if (images) {
+            volta::project(m.gemm, m.lo16, (const uint16_t*) wu->data, m.gated, T, D, LR);
+            volta::mix(m.R, m.grs, (const float*) wn->data, m.gated, out, m.mixed_bf, m.mixed_h, image, T, m.cs);
+        } else {
+            up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
+                   out, m.mixed_bf, m.mixed_h, T, m.cs);
+        }
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
             cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
@@ -56,8 +82,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             const basalt::kernels::cpu::ExpertLayout& lay_n = basalt::kernels::cpu::expert_layout();
             ppc->share->send_activations(lay_n.native ? lay_n.fmt[(size_t) l].gu_type : 42, m.mixed, (int) T, m.cs);
         }
-        if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
+        if (images) volta::project(m.gemm, m.xn16, (const uint16_t*) wi->data, m.inj, T, HC, D);
+        else if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
 
+        const volta::MixedImage current(m.gemm, m.mixed_bf, image, T);
         if (half == 0 && !core::is_qsa_layer(g, l)) {
             if (!gdn(v)) return false;
         } else if (half == 0) {
@@ -78,7 +106,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             if (!wnn) return false;
         }
         if (wnn) {
-            gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs);
+            if (images) volta::norm(m.R, m.bo, m.inj, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs);
+            else gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs);
             normed = true;
         } else {
             gr_write(m.R, m.bo, m.inj, HC, T, m.cs);

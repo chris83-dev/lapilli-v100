@@ -69,6 +69,7 @@ __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restr
 }
 // F-1: the row scale only (and the BF16 image); gr_mix_r_kernel recomputes r * rs * w itself, in the same order,
 // so the FP32 copy of the normalized rows (T x 10240 floats) is neither written nor read
+template<bool Image = false>
 __global__ void gr_norm_rs_kernel(const float* __restrict__ R, const float* __restrict__ w, float eps,
                                   float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
                                   uint16_t* __restrict__ xn16_lo) {
@@ -83,7 +84,7 @@ __global__ void gr_norm_rs_kernel(const float* __restrict__ R, const float* __re
     for (int d = threadIdx.x; d < N; d += blockDim.x) {
         const float v = r[d] * rs * w[c * N + d];
         const uint16_t h = bf(v);
-        xn16[row * N + d] = h;
+        xn16[row * N + d] = Image ? volta::image_bits(h) : h;
         if (xn16_lo) xn16_lo[row * N + d] = bf_lo(v, h);
     }
 }
@@ -252,6 +253,7 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_kernel(const uint16_t* __res
 // weights - the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are
 // the same bits, and R is not read back
 constexpr int GRW_PER = (N + 255) / 256;
+template<bool Image = false>
 __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict__ R, const float* __restrict__ bo,
                                                                const float* __restrict__ inj, int64_t inj_ld,
                                                                const float* __restrict__ w, float eps,
@@ -264,10 +266,13 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
     float* r = R + row * N;
     const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
     float v[GRW_PER];
+    // On A3B the image path always owns exactly eight entries per thread.
+    // Give nvcc a static trip count so v stays in registers across block_sum.
+    static_assert(!Image || N % 256 == 0);
     float ss = 0.0f;
     int k = 0;
 #pragma unroll
-    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+    for (int d = threadIdx.x; Image ? k < GRW_PER : d < N; d += 256, ++k) {
         const float x = fmaf(bo[t * N + d], sc, r[d]);
         r[d] = x;
         v[k] = x;
@@ -277,13 +282,14 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
     if (threadIdx.x == 0) rs_out[row] = rs;
     k = 0;
 #pragma unroll
-    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+    for (int d = threadIdx.x; Image ? k < GRW_PER : d < N; d += 256, ++k) {
         const float x = v[k] * rs * w[c * N + d];
         const uint16_t h = bf(x);
-        xn16[row * N + d] = h;
+        xn16[row * N + d] = Image ? volta::image_bits(h) : h;
         if (xn16_lo) xn16_lo[row * N + d] = bf_lo(x, h);
     }
 }
+template<bool Image = false>
 __global__ void gr_silu_kernel(const float* __restrict__ lo, uint16_t* __restrict__ lo16, uint16_t* __restrict__ lo16_lo,
                                int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -291,7 +297,7 @@ __global__ void gr_silu_kernel(const float* __restrict__ lo, uint16_t* __restric
     const float x = lo[i] / (float) HC;
     const float v = x / (1.0f + __expf(-x));
     const uint16_t h = bf(v);
-    lo16[i] = h;
+    lo16[i] = Image ? volta::image_bits(h) : h;
     if (lo16_lo) lo16_lo[i] = bf_lo(v, h);
 }
 __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restrict__ g, float* __restrict__ mixed,

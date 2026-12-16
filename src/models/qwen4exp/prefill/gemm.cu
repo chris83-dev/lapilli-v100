@@ -8,6 +8,9 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "basalt/models/qwen4exp/shape.hpp"
+#include "volta_dense.hpp"
+#include "volta_image.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -84,6 +87,16 @@ bool bf16_as_f16_here() {
     return c >= 70 && c < 75;
 }
 constexpr int64_t kF16RowElems = (int64_t) 1 << 23;   // X's FP16 image: 8 Mi elements (16 MiB) per block of rows
+
+// No restrict: an HC8 weight is converted in-place after widening. Read the
+// entire vector before storing to the same address.
+__global__ void convert4_kernel(const ushort4* src, ushort4* dst, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const ushort4 h = src[i];
+        dst[i] = make_ushort4(volta::image_bits(h.x), volta::image_bits(h.y),
+                              volta::image_bits(h.z), volta::image_bits(h.w));
+    }
+}
 
 // One handle made ahead of time per device, taken by the first Gemm that starts there.
 cublasHandle_t g_prepared[16] = {};
@@ -557,6 +570,64 @@ bool width_choice(Pinned& p, cublasLtHandle_t lt, cudaStream_t st, uint8_t* ws, 
 }
 
 }  // namespace
+namespace volta {
+bool enabled() {
+#if BASALT_CUDA_CC == 70
+    // A split prompt must use the same policy on all participating devices.
+    static const bool on = [] {
+        const char* opt = std::getenv("BASALT_VOLTA_DENSE");
+        const char* up = std::getenv("BASALT_UP_MIX");
+        if (!opt || std::strcmp(opt, "1") != 0 || (up && up[0] != '0') || !bf16_as_f16_here()) return false;
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess) return false;
+        for (int dev = 0; dev < count; ++dev) {
+            int major = 0, minor = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+                major != 7 || minor != 0) return false;
+        }
+        return count > 0;
+    }();
+    return on && models::qwen4exp::shape_index() == models::qwen4exp::kA3bShape;
+#else
+    return false;
+#endif
+}
+
+void convert(const uint16_t* src, uint16_t* image, int64_t n, void* stream) {
+    if (n % 4 || ((uintptr_t) src | (uintptr_t) image) % alignof(ushort4)) {
+        bf16_to_f16(src, image, n, stream);
+        return;
+    }
+    const unsigned grid = (unsigned) std::min<int64_t>(4096, (n + 1023) / 1024);
+    convert4_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>((const ushort4*) src, (ushort4*) image, n / 4);
+}
+
+void project(Gemm& gm, const uint16_t* x, const uint16_t* w, float* y, int64_t rows, int64_t n, int64_t k, int64_t ld) {
+    // Re-resolve on every use: never key an image cache by a potentially
+    // borrowed address. The next product can overwrite this scratch.
+    const uint16_t* src = gm.bf16_rows(w, n, k);
+    if (!src || n * k > gm.scratch_elems()) {
+        basalt::log::error("basalt", "prefill: invalid Volta weight or insufficient projection scratch");
+        std::exit(1);
+    }
+    convert(src, gm.scratch(), n * k, gm.stream());
+    gm.bf16_prepared(x, gm.scratch(), y, rows, n, k, ld);
+}
+}  // namespace volta
+
+void Gemm::bf16_prepared(const uint16_t* x, const uint16_t* w, float* y, int64_t rows, int64_t n, int64_t k, int64_t ld) {
+    if (ld <= 0) ld = n;
+    const int64_t rb = std::max<int64_t>(1, kF16RowElems / k);
+    // Elastic KV sizes the next request's expert cache from free VRAM.
+    // Skipping these lazy reservations changes expert placement (and hence
+    // decode scores) after the first chunk. Keep bf16's allocation schedule
+    // even though these inputs don't need to be copied into the buffers.
+    // If allocation fails, the caller's prepared images remain usable.
+    f16_images(n * k, std::min(rows, rb) * k);
+    for (int64_t t = 0; t < rows; t += rb)
+        f16(x + t * k, w, y + t * ld, std::min(rb, rows - t), n, k, ld);
+}
 
 bool Gemm::prepare_handle(std::string& err) {
     int dev = 0;
@@ -677,13 +748,18 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (K > 0 && bf16_as_f16_here()) {   // Volta: the tensor cores, through FP16 images of W and of X's row blocks
+        const bool vec = volta::enabled();
         const int64_t rb = std::max<int64_t>(1, std::min<int64_t>(T, kF16RowElems / K));
         if (f16_images(N * K, rb * K)) {
-            bf16_to_f16(W, wh_, N * K, stream_);
+            auto* wh = (uint16_t*) wh_;
+            auto* xh = (uint16_t*) xh_;
+            if (vec) volta::convert(W, wh, N * K, stream_);
+            else bf16_to_f16(W, wh, N * K, stream_);
             for (int64_t r0 = 0; r0 < T; r0 += rb) {
                 const int64_t tb = std::min<int64_t>(rb, T - r0);
-                bf16_to_f16(X + (size_t) r0 * (size_t) K, xh_, tb * K, stream_);
-                f16((const uint16_t*) xh_, (const uint16_t*) wh_, Y + (size_t) r0 * (size_t) ldy, tb, N, K, ldy, beta);
+                if (vec) volta::convert(X + r0 * K, xh, tb * K, stream_);
+                else bf16_to_f16(X + r0 * K, xh, tb * K, stream_);
+                f16(xh, wh, Y + r0 * ldy, tb, N, K, ldy, beta);
             }
             return;
         }

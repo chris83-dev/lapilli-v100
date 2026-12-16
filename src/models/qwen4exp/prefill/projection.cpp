@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "volta_dense.hpp"
 #include "basalt/log.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
@@ -67,6 +68,12 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy) {
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
+    const auto* image = volta::MixedImage::current;
+    if (image && image->image && &image->gemm == &gm && image->bf == X && image->rows == T &&
+        w->ne0 == N && w->ne1 > 0 && w->ne1 * N <= gm.scratch_elems()) {
+        volta::project(gm, image->image, (const uint16_t*) w->data, Y, T, w->ne1, N, ldy);
+        return true;
+    }
     gm.bf16_w(X, (const uint16_t*) w->data, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy);
     return true;
 }

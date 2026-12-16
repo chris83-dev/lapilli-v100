@@ -8,6 +8,8 @@
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "volta_dense.hpp"
+#include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <exception>
@@ -103,6 +105,16 @@ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
         const int64_t HD = basalt::kernels::ple_hc_dim();
         const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
         const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
+        // A3B's two weight images need 40 MiB of the 64 MiB dequant scratch.
+        // No other projection uses it between sub-batches; rebuild after each
+        // loan instead of keeping a pointer to a possibly remapped tensor.
+        const bool image = volta::enabled() && m.gemm.scratch_elems() >= (HD + N) * N;
+        auto* wk = m.gemm.scratch();
+        if (image) {
+            if (pw.key_bf16) volta::convert(pw.key_bf16, wk, HD * N, m.cs);
+            else basalt::kernels::dequant_f16(pw.key_native_type, pw.key_native_data, 0, HD, N, wk, m.cs);
+            volta::convert(pw.value_bf16, wk + HD * N, N * N, m.cs);
+        }
         for (int64_t s0 = 0; s0 < T; s0 += SB) {
             const int64_t nb = std::min(SB, T - s0);
             uint8_t* q = m.region;
@@ -114,7 +126,15 @@ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
             float* gate = carve_f((size_t) nb * 4);
             uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
             const float* emb = m.ple_emb + s0 * N;
-            if (pw.key_bf16 != nullptr) {
+            if (image) {
+                if (!pw.key_bf16) {
+                    to_f16(emb, e16, nb * N, m.cs);
+                    m.gemm.f16(e16, wk, key, nb, HD, N);
+                }
+                volta::prepare(emb, e16, nb * N, m.cs);
+                if (pw.key_bf16) m.gemm.bf16_prepared(e16, wk, key, nb, HD, N);
+                m.gemm.bf16_prepared(e16, wk + HD * N, val, nb, N, N);
+            } else if (pw.key_bf16 != nullptr) {
                 to_bf16(emb, e16, nb * N, m.cs);
                 m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
             } else {
@@ -122,7 +142,7 @@ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
                 m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
                 to_bf16(emb, e16, nb * N, m.cs);
             }
-            m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
+            if (!image) m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
             try {
                 basalt::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
                                                           gate, (int) nb, m.cs);

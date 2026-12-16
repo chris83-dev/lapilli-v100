@@ -15,6 +15,8 @@
 #include "basalt/kernels/volta_compat.cuh"
 
 #include "basalt/models/qwen4exp/shape.hpp"
+#include "volta_dense.hpp"
+#include "volta_image.cuh"
 
 namespace basalt::prefill {
 using models::qwen4exp::kFlash;
@@ -42,6 +44,76 @@ static_assert(kShapeCount == 3, "each shape has its own copy of this file's code
 #include "kernels_body.inc"
 #undef Q4_NS
 #undef Q4_SHAPE
+
+namespace volta {
+void norm(float* R, const float* bo, const float* inj, const float* w, float eps, float* rs,
+          uint16_t* x, int64_t rows, void* stream) {
+    if (bo)
+        prefill_a3b::gr_write_norm_rs_kernel<true><<<unsigned(rows * 4), 256, 0, (cudaStream_t) stream>>>(
+            R, bo, inj, 4, w, eps, rs, x, nullptr);
+    else
+        prefill_a3b::gr_norm_rs_kernel<true><<<unsigned(rows * 4), 256, 0, (cudaStream_t) stream>>>(
+            R, w, eps, rs, x, nullptr);
+    prefill_a3b::check("volta norm");
+}
+void silu(const float* lo, uint16_t* x, int64_t rows, void* stream) {
+    prefill_a3b::gr_silu_kernel<true><<<unsigned(rows), kA3b.lr, 0, (cudaStream_t) stream>>>(
+        lo, x, nullptr, rows * kA3b.lr);
+    prefill_a3b::check("volta silu");
+}
+
+__global__ void prepare_kernel(const float* src, uint16_t* dst, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        dst[i] = image_bits(prefill_a3b::bf(src[i]));
+}
+void prepare(const float* src, uint16_t* image, int64_t n, void* stream) {
+    prepare_kernel<<<std::min(4096u, prefill_a3b::blocks_for(n)), 256, 0, (cudaStream_t) stream>>>(src, image, n);
+    prefill_a3b::check("volta prepare");
+}
+
+// Four adjacent columns per thread. The reduction is still a chain of four
+// FP32 FMAs in channel order. The native half and rounded half are distinct.
+__global__ void mix_kernel(const float4* __restrict__ R, const float4* __restrict__ rs,
+                           const float4* __restrict__ w, const float4* __restrict__ gates,
+                           float4* __restrict__ out, ushort4* __restrict__ bf, ushort4* __restrict__ half,
+                           ushort4* __restrict__ image) {
+    constexpr int width = kA3b.embd / 4;
+    const int t = blockIdx.x, d = blockIdx.y * blockDim.x + threadIdx.x;
+    const float4 scales = rs[t];
+    const float scale[4] = {scales.x, scales.y, scales.z, scales.w};
+    float4 a = {};
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int i = (4 * t + c) * width + d;
+        const float4 r = R[i], g = gates[i], v = w[c * width + d];
+        a.x = fmaf(r.x * scale[c] * v.x, prefill_a3b::sigm(g.x), a.x);
+        a.y = fmaf(r.y * scale[c] * v.y, prefill_a3b::sigm(g.y), a.y);
+        a.z = fmaf(r.z * scale[c] * v.z, prefill_a3b::sigm(g.z), a.z);
+        a.w = fmaf(r.w * scale[c] * v.w, prefill_a3b::sigm(g.w), a.w);
+    }
+    const int i = t * width + d;
+    a.x *= 0.25f; a.y *= 0.25f; a.z *= 0.25f; a.w *= 0.25f;
+    if (out) out[i] = a;
+    using prefill_a3b::hf;
+    half[i] = make_ushort4(hf(a.x), hf(a.y), hf(a.z), hf(a.w));
+    const ushort4 b = make_ushort4(prefill_a3b::bf(a.x), prefill_a3b::bf(a.y), prefill_a3b::bf(a.z), prefill_a3b::bf(a.w));
+    bf[i] = b;
+    image[i] = make_ushort4(image_bits(b.x), image_bits(b.y), image_bits(b.z), image_bits(b.w));
+}
+void mix(const float* R, const float* rs, const float* w, const float* gates, float* out,
+         uint16_t* bf, uint16_t* half, uint16_t* image, int64_t rows, void* stream) {
+    // The chunk arena is aligned. A remapped norm weight need not be.
+    if ((uintptr_t) w % alignof(float4)) {
+        gr_mix_r(R, rs, w, gates, out, bf, rows, stream, half);
+        convert(bf, image, rows * kA3b.embd, stream);
+        return;
+    }
+    mix_kernel<<<dim3(unsigned(rows), 4), 128, 0, (cudaStream_t) stream>>>(
+        (const float4*) R, (const float4*) rs, (const float4*) w, (const float4*) gates, (float4*) out,
+        (ushort4*) bf, (ushort4*) half, (ushort4*) image);
+    prefill_a3b::check("volta collapse");
+}
+}  // namespace volta
 
 // the entry points, to the active shape's copy
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size, uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage) {

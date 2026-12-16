@@ -106,3 +106,27 @@ Concurrent greedy requests of 256 tokens, aggregate tok/s:
 | Qwen3.6-35B-A3B | | 1,362 | 2,266 | 2,084 |
 
 On the RTX 5060 Ti alone: 124 tok/s conversation, 200 structured output, 130 prose.
+
+## Q6_K packs on two V100s
+
+A pack converted from `Qwen4-35B-A3B-UD-Q6_K_XL.gguf` (Q6_K experts) loads and serves on two V100s with `--gpu 0,1 --gpu-mode peer --kv int8`. The grouped decode kernels and the MMQ prefill already ran Q6_K; only the load guard refused it.
+
+Measured on two V100-SXM2-16GB with NVLink, NVFP4 pack against the Q6_K pack, nothing else resident on either card:
+
+| Test | NVFP4 | Q6_K |
+| --- | ---: | ---: |
+| Decode, one request | 104 | 90 to 95 |
+| Decode, 4 requests, aggregate | 95 | 66 |
+| First token, 50K prompt | 12.3 s | 20.9 s |
+
+The Q6_K pack holds 14.3 GiB of experts on the peer card (467 MiB free there), 7.2 GiB on the main card and 3.1 GiB in RAM; none read from SSD. Another model resident on the main card (for example a 2.7 GiB OCR model) pushes about 2,000 experts to SSD and cuts decode to 57 to 62 tok/s.
+
+Remaining gaps:
+
+- No vision. The test pack was converted without the image tower (`images=off`). A Q6_K pack with a BF16 image tower is untested.
+- The drafter is the NVFP4 pack's MTP layer grafted into the Q6_K pack. Draft acceptance against the Q6_K main model was not measured.
+- Only two cards were tested. One card does not fit the pack without spilling most experts to RAM or SSD, and was not run.
+- The load guard no longer checks that the decode MoE formats match; other format mixes are not rejected there and were not run. Only Q6_K gate/up/down with NVFP4 dense layers was run.
+- Prompt reading is about 1.7 times slower than NVFP4 (50K tokens: 20.9 s against 12.3 s), and 4 request throughput is 30% lower.
+- The converter needs the GGUF's MTP tensors (`fa6f8273`, `5912ee40`); a GGUF without them gives a pack with no drafter.
+- No test was added: the check was a load and generation run on the two cards.

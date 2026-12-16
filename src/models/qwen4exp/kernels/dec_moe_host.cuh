@@ -298,7 +298,9 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
     // the peer's persistent kernel is built for 640-wide experts (its SwiGLU rows and down items); CUDA0's own share
     // runs the grouped kernels, which take the widths native_expert_supported names
     const bool width = peer ? n_ff == 640 : native_expert_supported(gu_type, d_type, n_embd, n_ff);
-    return pair && gu && d && width && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
+    // A split stage runs its own grouped down kernel. The persistent peer kernel has no Q6_K down.
+    const bool grouped_q6 = !peer && gu_type == 14 && d_type == 14;
+    return ((pair && gu && d) || grouped_q6) && width && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
 }
 
 bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {

@@ -2,7 +2,7 @@
 //
 //     build/dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N]
 //     build/dec_moe_parity --nvfp4 [--bench | --stress N]   (synthetic NVFP4 experts with their scale tail, no GGUF)
-//     build/dec_moe_parity --a3b [--bench]       (the same NVFP4 experts at Qwen4-35B-A3B's widths: 2048 wide, 512-wide
+//     build/dec_moe_parity --a3b [--bench]       (NVFP4 and Q6_K experts at Qwen4-35B-A3B's widths: 2048 wide, 512-wide
 //                                                 experts, 256 experts top-8, windows of 1..16 rows; CUDA0's tail only,
 //                                                 the peer and VRAM kernels being built for 640-wide experts)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
@@ -600,6 +600,7 @@ int main(int argc, char** argv) {
     std::vector<std::pair<int, int>> fmt(64, {-1, -1});
     std::vector<int> auto_layers;
     if (nvfp4) { fmt[0] = {40, 40}; auto_layers.push_back(0); layers.clear(); }
+    if (a3b) { fmt[1] = {14, 14}; auto_layers.push_back(1); }
     if (kq) {
         fmt[0] = {12, 7}; fmt[1] = {12, 8}; fmt[2] = {13, 8}; fmt[3] = {8, 8}; fmt[4] = {14, 8};
         fmt[5] = {16, 6}; fmt[6] = {22, 6}; fmt[7] = {18, 6}; fmt[8] = {23, 6};
@@ -658,11 +659,11 @@ int main(int argc, char** argv) {
         std::printf("layer %d: gate/up type %d, down type %d, %lld wide, %lld-wide experts, %.2f MB per expert, formats %s\n",
                     l, gt, dt, (long long) H, (long long) FF, L.bytes / 1e6,
                     peer_ok ? "covered" : tail_ok ? "covered on CUDA0 (no peer kernel)" : "NOT COVERED");
-        if (!tail_ok || (!a3b && !peer_ok)) { ++g_fail; continue; }
+        if (!tail_ok || peer_ok == a3b) { ++g_fail; continue; }
         // NX distinct experts' blobs; expert id e uses blob e % NX
         constexpr int NX = 48;
-        std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : kq ? kq_blobs(L, NX, rng)
-                                                                    : std::vector<uint8_t>((size_t) NX * L.bytes);
+        std::vector<uint8_t> blobs = !synth ? std::vector<uint8_t>((size_t) NX * L.bytes)
+                                            : gt == 40 ? nvfp4_blobs(L, NX, rng) : kq_blobs(L, NX, rng);
         for (int x = 0; !synth && x < NX; ++x) {
             const basalt::GgufFile& gguf = *gguf_p;
             const auto* tg = gguf.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");

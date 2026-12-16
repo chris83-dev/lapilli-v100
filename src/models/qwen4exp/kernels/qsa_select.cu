@@ -7,6 +7,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "smem_opt_in.cuh"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -31,6 +32,21 @@ __device__ __forceinline__ uint32_t order_key(float s) {
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
+__device__ __forceinline__ float warp_score(const float* key, const float* query, int lane) {
+    const float4 k4 = *reinterpret_cast<const float4*>(key + lane * 4);
+    const float* q = query + lane * 4;
+    float score = 0.0f;
+#pragma unroll
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
+        float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        score += d > 0.0f ? d : 0.0f;
+    }
+    return score;
+}
+
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const float* __restrict__ pooled,
                                                                         const float* __restrict__ dead,
                                                                         const float* __restrict__ q_idx,
@@ -43,17 +59,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const fl
     if (b > n_bid || b >= max_blocks) return;
     const int lane = threadIdx.x & 31;
     const float* key = (b == n_bid) ? dead : pooled + b * IDX_DIM;
-    const float4 k4 = *reinterpret_cast<const float4*>(key + lane * 4);
-    const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + lane * 4;
-    float score = 0.0f;
-#pragma unroll
-    for (int h = 0; h < IDX_HEADS; ++h) {
-        const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
-        float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
-        score += d > 0.0f ? d : 0.0f;
-    }
+    float score = warp_score(key, q_idx + qi * IDX_HEADS * IDX_DIM, lane);
     if (lane == 0) {
         if (b == n_bid && n_kv % R != 0) score += 1e9f;
         out[qi * max_blocks + b] = score;
@@ -278,17 +284,7 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
     if (n_bid >= max_blocks) return;
     const int lane = threadIdx.x & 31;
-    const float4 k4 = *reinterpret_cast<const float4*>(dead + lane * 4);
-    const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + lane * 4;
-    float score = 0.0f;
-#pragma unroll
-    for (int h = 0; h < IDX_HEADS; ++h) {
-        const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
-        float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
-        score += d > 0.0f ? d : 0.0f;
-    }
+    float score = warp_score(dead, q_idx + qi * IDX_HEADS * IDX_DIM, lane);
     if (lane == 0) {
         if (n_kv % R != 0) score += 1e9f;
         out[qi * max_blocks + n_bid] = score;
@@ -2000,5 +1996,7 @@ bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream) {
     }
     return true;
 }
+
+#include "qsa_select_volta.inc"
 
 }  // namespace basalt::kernels

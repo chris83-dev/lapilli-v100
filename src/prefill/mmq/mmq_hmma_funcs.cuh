@@ -10,6 +10,8 @@
 // every partial sum an integer): s0 and s1 are the dp4a's values, and the same three float operations follow in the same
 // order.  Only the threads change: the block's 32 quad pairs own 8x8 sub-tiles of the 128 x J tile (NRB row blocks x
 // NCB column blocks each), and write_back writes the same (i, j) values.  J a multiple of 16 (the others keep dp4a).
+// Q6_K uses the same two 16-value sums with |code| <= 32, so each partial sum is still exact
+// (16 * 32 * 127 < 2^24). Its loader interleaves the codes and scales by row.
 #pragma once
 
 #include "basalt/kernels/dense_decode.cuh"
@@ -121,15 +123,18 @@ template <int J> static __device__ __forceinline__ void mmq_hmma_y_to_half(const
     }
 }
 
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_nvfp4_q8_1_hmma_yh(
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_16_q8_1_hmma_yh(
         const int * __restrict__ x, const int * __restrict__ y, const __half * __restrict__ yh, float * __restrict__ sum,
         const int k00) {
     using S = mmq_hmma_shape<J>;
     constexpr int I = ggml_cuda_mmq_get_I(type, J, fallback);
     static_assert(I == 128, "the tile's 16 row blocks");
     constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_NVFP4, I);
+    constexpr int stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+    constexpr int qs_stride = type == GGML_TYPE_Q6_K ? stride : 2 * MMQ_TILE_NE_K + 1;
+    constexpr int df_stride = type == GGML_TYPE_Q6_K ? stride : 2 * MMQ_TILE_NE_K / 4 + 1;
     const int   * x_qs = (const int   *) x;
-    const float * x_df = (const float *) x_qs + txs.qs;
+    const float * x_df = (const float *) x_qs + (type == GGML_TYPE_Q6_K ? 2 * MMQ_TILE_NE_K : txs.qs);
     const float * y_df = (const float *) y;
     const int lane = threadIdx.x, ab = basalt::kernels::mma884_ab_index(lane);
     int rb0, cb0;
@@ -141,7 +146,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         unsigned a[S::NRB][8][2];   // the lane's row (ab) of each row block: the block's 8 ints (4 values each)
 #pragma unroll
         for (int r = 0; r < S::NRB; ++r) {
-            const int * xq = &x_qs[(8 * (rb0 + r) + ab) * (2 * MMQ_TILE_NE_K + 1) + k0];
+            const int * xq = &x_qs[(8 * (rb0 + r) + ab) * qs_stride + k0];
 #pragma unroll
             for (int s = 0; s < 8; ++s) mmq_hmma_i8x4(xq[s], a[r][s][0], a[r][s][1]);
         }
@@ -152,7 +157,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         for (int r = 0; r < S::NRB; ++r)
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const float * p = &x_df[(8 * (rb0 + r) + r0 + 2 * h) * (2 * MMQ_TILE_NE_K / 4 + 1) + k0 / 4];
+                const float * p = &x_df[(8 * (rb0 + r) + r0 + 2 * h) * df_stride + k0 / 4];
                 dx[r][h][0] = p[0];
                 dx[r][h][1] = p[1];
             }
@@ -180,8 +185,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {   // element e: row r0 + (e & 2), column c0l + (e & 4) + (e & 1)
                     const float * d = dx[r][(e >> 1) & 1];
-                    float t = c0[e] * d[0];   // the dp4a path's FMUL.FTZ, FFMA.FTZ, FFMA.FTZ
-                    t = fmaf(c1[e], d[1], t);
+                    // Q6_K's emulated MMA rounds the second product first, NVFP4's dp4a the first.
+                    const float t = type == GGML_TYPE_Q6_K ? fmaf(c0[e], d[0], c1[e] * d[1])
+                                                            : fmaf(c1[e], d[1], c0[e] * d[0]);
                     float & acc = sum[(r * S::NCB + cb) * 8 + e];
                     acc = fmaf(t, d8[(e & 1) + ((e >> 2) << 1)], acc);
                 }
@@ -196,18 +202,21 @@ static constexpr __host__ __device__ int mmq_hmma_nbytes_yh(const int J) { retur
 // mul_mat_q_process_tile's vec_dot on the tensor cores (mmq.cuh, variant 1): the y tile to fp16 integers after the x tile,
 // a barrier, the dot (process_tile's own barrier follows); the fp16 tile is found from the kernel's shared memory as
 // process_tile lays it out, not from x (x is a const restrict pointer).
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_nvfp4_q8_1_hmma_tile(
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_16_q8_1_hmma_tile(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nthreads  = ggml_cuda_mmq_get_nthreads(type, J, fallback);
     static_assert(nthreads == 256 && warp_size == 32, "mmq_hmma_y_to_half: 8 warps");
-    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_NVFP4, ggml_cuda_mmq_get_I(type, J, fallback));
+    constexpr int I = ggml_cuda_mmq_get_I(type, J, fallback);
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_NVFP4, I);
+    constexpr int words = type == GGML_TYPE_Q6_K ? I * ggml_cuda_mmq_get_sram_stride(type, J, fallback)
+                                                 : txs.qs + txs.dm + txs.sc;
     extern __shared__ int data_mul_mat_q[];
     int * tile_x = data_mul_mat_q + J + GGML_PAD(J * MMQ_TILE_Y_K, nthreads);
-    __half * yh = reinterpret_cast<__half *>(tile_x + txs.qs + txs.dm + txs.sc);
+    __half * yh = reinterpret_cast<__half *>(tile_x + words);
     mmq_hmma_y_to_half<J>(y, yh);
     __syncthreads();
-    ggml_cuda_mmq_vec_dot_nvfp4_q8_1_hmma_yh<type, J, fallback>(x, y, yh, sum, k00);
+    ggml_cuda_mmq_vec_dot_16_q8_1_hmma_yh<type, J, fallback>(x, y, yh, sum, k00);
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_write_back_hmma(

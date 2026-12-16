@@ -217,13 +217,11 @@ static constexpr __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_
 #include "mmq_load_tiles.cuh"
 #include "mmq_vec_dot.cuh"
 #include "mmq_dp4a_funcs.cuh"   // the dp4a path (Volta)
-#include "mmq_hmma_funcs.cuh"   // (Lapilli, V100) NVFP4: the dp4a path's sums on the tensor cores, the same bits
+#include "mmq_hmma_funcs.cuh"
 
-// (Lapilli, V100) the variant of a tile: 1 = NVFP4 on the dp4a path with J a multiple of 16, on the tensor
-// cores (mmq_hmma_funcs.cuh: bitwise the dp4a results; 34 KB more shared memory at J = 128), when chosen at run time
-// (mmq_hmma_on); 0 = the dp4a or mma functions of the type.  A tile the variant does not apply to stays variant 0.
+// Volta: use the native loader for each format, then the shared 16-value integer dot on tensor cores.
 static constexpr __host__ __device__ int mmq_hmma_variant(const ggml_type type, const int J, const int V) {
-    return V == 1 && type == GGML_TYPE_NVFP4 && ggml_cuda_mmq_dp4a_type(type) && J % 16 == 0 ? 1 : 0;
+    return V == 1 && J % 16 == 0 && BASALT_MMQ_DP4A && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q6_K) ? 1 : 0;
 }
 // BASALT_MMQ_HMMA=1 (read once) or mmq_hmma_set(1): variant 1; mmq_hmma_set(2): variant 0 whatever the variable says
 // (mmq_host.cu holds the setting: the tests compare both in one process).
@@ -279,10 +277,11 @@ struct ggml_cuda_mmq_util_funcs {
 
 template <ggml_type type, int J, bool fallback, int V = 0>
 static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_funcs() {
-    if constexpr (mmq_hmma_variant(type, J, V) == 1) {   // (Lapilli, V100) the dp4a loader, the dot on the tensor cores
+    if constexpr (mmq_hmma_variant(type, J, V) == 1) {
         return ggml_cuda_mmq_util_funcs(
-            ggml_cuda_mmq_load_tiles_nvfp4_dp4a<type, J, fallback>,
-            ggml_cuda_mmq_vec_dot_nvfp4_q8_1_hmma_tile<type, J, fallback>,
+            type == GGML_TYPE_Q6_K ? ggml_cuda_mmq_load_tiles_q6_K<type, J, fallback>
+                                   : ggml_cuda_mmq_load_tiles_nvfp4_dp4a<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_16_q8_1_hmma_tile<type, J, fallback>,
             ggml_cuda_mmq_write_back_hmma<type, J, fallback>);
     }
     // the original dp4a functions for these four formats (paired as in llama.cpp 3cf03257)
@@ -1123,7 +1122,7 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
 
 template <ggml_type type>
 void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
-    if constexpr (mmq_hmma_variant(type, 16, 1) == 1) {   // (Lapilli, V100) NVFP4 on the tensor cores when chosen
+    if constexpr (mmq_hmma_variant(type, 16, 1) == 1) {
         if (mmq_hmma_on()) {
             if (args.nrows_x % 128 == 0) mul_mat_q_switch_J<type, false, 1>(ctx, args, stream);
             else mul_mat_q_switch_J<type, true, 1>(ctx, args, stream);

@@ -59,7 +59,7 @@ __global__ void __launch_bounds__(256) tile_kernel(const char * x, const int * y
             if (MODE == 0 || MODE == 4) {
                 mmq_hmma_y_to_half<J>(tile_y, yh);
                 __syncthreads();
-                ggml_cuda_mmq_vec_dot_nvfp4_q8_1_hmma_yh<kT, J, fallback>(tile_x, tile_y, yh, sb, half * MMQ_TILE_NE_K);
+                ggml_cuda_mmq_vec_dot_16_q8_1_hmma_yh<kT, J, fallback>(tile_x, tile_y, yh, sb, half * MMQ_TILE_NE_K);
             }
             if (MODE == 3 && tile_x[threadIdx.x] == 0x7F7F7F7F && tile_y[threadIdx.x] == 1) sa[0] += 1.0f;   // keeps the loads
             __syncthreads();
@@ -184,10 +184,18 @@ void fill_y(std::mt19937 & rng, std::vector<int> & hy, int kblocks, int T) {
         }
 }
 
+template <ggml_type type = kT>
 void real_case(std::mt19937 & rng, int rows, int cols, int T, bool timing) {
-    const int blocks = cols / 64, kblocks = cols / 128;
-    std::vector<uint8_t> hx((size_t) rows * blocks * sizeof(block_nvfp4));
-    fill_x(rng, hx);
+    constexpr bool q6 = type == GGML_TYPE_Q6_K;
+    const int blocks = cols / (q6 ? 256 : 64), kblocks = cols / 128;
+    std::vector<uint8_t> hx((size_t) rows * blocks * (q6 ? sizeof(block_q6_K) : sizeof(block_nvfp4)));
+    if constexpr (q6) {
+        for (auto & b : hx) b = (uint8_t) rng();
+        for (size_t i = 0; i < hx.size(); i += sizeof(block_q6_K)) {
+            const __half d = __float2half((int(rng() % 2049) - 1024) / 65536.f);
+            std::memcpy(&hx[i + offsetof(block_q6_K, d)], &d, sizeof d);
+        }
+    } else fill_x(rng, hx);
     std::vector<int> hy(((size_t) kblocks * T + 128) * 36, 0);
     fill_y(rng, hy, kblocks, T);
     char * dx;
@@ -201,13 +209,13 @@ void real_case(std::mt19937 & rng, int rows, int cols, int T, bool timing) {
     int dev = 0;
     cudaGetDevice(&dev);
     ggml_backend_cuda_context ctx(dev);
-    const mmq_args a = {dx, kT, dy, nullptr, nullptr, dd, cols, rows, T, blocks, T, rows, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, T, T};
+    const mmq_args a = {dx, type, dy, nullptr, nullptr, dd, cols, rows, T, blocks, T, rows, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, T, T};
     std::vector<float> out[2];
     float ms[2] = {};
     for (int v = 0; v < 2; ++v) {
         mmq_hmma_set(v == 0 ? 2 : 1);
         cudaMemset(dd, v == 0 ? 0xEE : 0xDD, (size_t) rows * T * 4);
-        mul_mat_q_case<kT>(ctx, a, 0);
+        mul_mat_q_case<type>(ctx, a, 0);
         const cudaError_t err = cudaDeviceSynchronize();
         if (err != cudaSuccess) {
             std::printf("real %d x %d, %d columns: %s\n", rows, cols, T, cudaGetErrorString(err));
@@ -221,7 +229,7 @@ void real_case(std::mt19937 & rng, int rows, int cols, int T, bool timing) {
             cudaEventCreate(&e0);
             cudaEventCreate(&e1);
             cudaEventRecord(e0);
-            for (int r = 0; r < 10; ++r) mul_mat_q_case<kT>(ctx, a, 0);
+            for (int r = 0; r < 10; ++r) mul_mat_q_case<type>(ctx, a, 0);
             cudaEventRecord(e1);
             cudaEventSynchronize(e1);
             cudaEventElapsedTime(&ms[v], e0, e1);
@@ -231,10 +239,10 @@ void real_case(std::mt19937 & rng, int rows, int cols, int T, bool timing) {
     long diff = 0, first = -1;
     for (size_t i = 0; i < out[0].size(); ++i)
         if (std::memcmp(&out[0][i], &out[1][i], 4) != 0) { if (first < 0) first = (long) i; ++diff; }
-    std::printf("real %5d x %5d, %4d columns: %s", rows, cols, T, diff ? "DIFFERS" : "bitwise");
+    std::printf("%s %5d x %5d, %4d columns: %s", q6 ? "Q6_K" : "NVFP4", rows, cols, T, diff ? "DIFFERS" : "bitwise");
     if (diff) std::printf(" (%ld of %zu, first at %ld: %.9g against %.9g)", diff, out[0].size(), first, (double) out[1][(size_t) first],
                           (double) out[0][(size_t) first]);
-    if (timing) std::printf("; dp4a %.1f us, tensor cores %.1f us (%+.1f %%)", 100.0 * ms[0], 100.0 * ms[1], 100.0 * (ms[1] / ms[0] - 1.0));
+    if (timing) std::printf("; reference %.1f us, tensor cores %.1f us (%+.1f %%)", 100.0 * ms[0], 100.0 * ms[1], 100.0 * (ms[1] / ms[0] - 1.0));
     std::printf("\n");
     if (diff) ++fails;
     cudaFree(dx);
@@ -268,6 +276,11 @@ int main(int argc, char ** argv) {
     real_case(rng, 17408, 5120, 384, false);
     real_case(rng, 1000, 5120, 256, false);
     real_case(rng, 6000, 2560, 77, false);
+    for (const int T : {8, 16, 31, 48, 64, 80, 96, 112, 128, 257, 512}) {
+        real_case<GGML_TYPE_Q6_K>(rng, 1024, 2048, T, bench);
+        real_case<GGML_TYPE_Q6_K>(rng, 2048, 512, T, bench);
+    }
+    real_case<GGML_TYPE_Q6_K>(rng, 1000, 2048, 129, false);
     if (bench) {
         real_case(rng, 6144, 5120, 2048, true);
         real_case(rng, 17408, 5120, 2048, true);

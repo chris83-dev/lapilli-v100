@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "../serve/pipe_budget.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -120,8 +121,8 @@ int cache_size(Context& context) {
             // then (QfnEngine::graph_room): a start holds none back, whatever the slots
             if (o.serve && o.batch >= 2 && slot0_is_solo) late_room += kSlotWindowsMib << 20;
         }
-        const int64_t reserve_b = std::max<int64_t>((int64_t) o.vram_reserve_mib << 20,
-                                                    late_room + ((int64_t) vram_floor_mib() << 20));
+        int64_t reserve_b = std::max<int64_t>((int64_t) o.vram_reserve_mib << 20,
+                                              late_room + ((int64_t) vram_floor_mib() << 20));
         // the GDN mixer split by key head loads CUDA0's share of the GDN layers after the cache is sized
         if (o.peer_device >= 1) {
             int d0 = 0;
@@ -153,9 +154,17 @@ int cache_size(Context& context) {
             }
             cudaGetLastError();
         }
-        const int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
+        int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
+        if (multi_gpu && *context.pipe_batch_want && slots < (*context.split_at)[0] * g.n_expert) {
+            *context.pipe_batch_want = false;
+            o.vram_reserve_mib -= serve::kPipeReserveMib;
+            reserve_b = std::max<int64_t>((int64_t) o.vram_reserve_mib << 20, late_room + ((int64_t) vram_floor_mib() << 20));
+            reserve = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
+            slots = ((int64_t) free_b - reserve) / blob;
+            basalt::log::info("basalt generate", "pipe batch: off: CUDA0 cannot hold all experts");
+        }
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         // a reserve raised to hold the late room says what was asked
@@ -239,8 +248,15 @@ int cache_size(Context& context) {
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
         const int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
-        const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
-        const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
+        int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
+        int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
+        if (*context.pipe_batch_want && std::min<int64_t>(o.expert_cache, fit) < (*context.split_at)[0] * g.n_expert) {
+            *context.pipe_batch_want = false;
+            o.vram_reserve_mib -= serve::kPipeReserveMib;
+            reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
+            fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
+            basalt::log::info("basalt generate", "pipe batch: off: CUDA0 cannot hold all experts");
+        }
         if (o.expert_cache > fit) {
             // a WARNING that names the knob: the user asked for this size, and gets fewer slots
             basalt::log::warn("basalt generate", "layer split: --expert-cache %d leaves no room for the "

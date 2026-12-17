@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/qfn_serve.cpp - Flash-Next's engine handed to the shared server: the slots' sessions, the model they
 // belong to, and the checks that run in place of serving.
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/model/batch_check.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -38,8 +39,9 @@ private:
 int QfnEngine::init_slots() {
     rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
     sviews.assign(stages.size(), std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1)));
+    stage_evicted.assign(stages.size(), {});   // sized once here: kv_side() hands out pointers into it
     vis_slot.assign((size_t) std::max(o.batch, 1), SlotVision{});
-    commit_open = false;
+    for (Chain& c : chains_) c.commit_open = false;
     // the real MTP drafts in the batch windows (a draft K/V per slot)
     batch_spec = ((mtp_on && mtp.main_store() > 0) || df_on) && o.batch > 0;
     S_all = S;
@@ -68,6 +70,49 @@ int QfnEngine::init_slots() {
     // (the idle link; the windows measure what the copies reach beside the pool)
     drive.d.bus_gbps = main_link_gbps;   // the probe seeds it; the batch windows' own copies then set it (QfnEngine::measure_link)
     ver.set_staged_link(main_link_gbps > 0.0 ? main_link_gbps : basalt::kernels::kStagedLinkGBps);
+    if (pipe_batch_on) {
+        basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
+        const int devices[4] = {0, stages[0]->dev, 0, stages[0]->dev};
+        const uint64_t reserve = (uint64_t) o.vram_reserve_mib << 20;
+        const uint64_t headroom = (uint64_t) pool_headroom();
+        int warmed = 0;
+        std::string why;
+        if (!batch_spec || turns) why = "batch speculation or batch KV kernels unavailable";
+        for (int rows = 1; why.empty() && rows <= ver.max_t(); ++rows) {
+            for (int k = 0; k < 4 && why.empty(); ++k) {
+                const basalt::core::OnDevice on(devices[k]);
+                size_t free = 0, total = 0;
+                if (basalt::core::gpu_mem_info(&free, &total) != cudaSuccess) {
+                    why = "free-VRAM query failed";
+                } else if (!pipe_graph_room(free, reserve, headroom, kPipeGraphBudgetBytes)) {
+                    why = "graph would consume the elastic KV reserve or window headroom";
+                } else if (!vs[k]->capture_batch_rows(rows, why)) {
+                    if (why.empty()) why = "graph capture failed";
+                } else if (basalt::core::gpu_mem_info(&free, &total) != cudaSuccess || !pipe_graph_room(free, reserve, headroom, 0)) {
+                    why = "graph capture consumed the elastic KV reserve or window headroom";
+                }
+            }
+            if (why.empty()) ++warmed;
+        }
+        for (int k = 0; k < 4 && why.empty(); ++k) {
+            if (!vs[k]->zero_doorbell()) why = "a verifier requires host-planned experts";
+            else if (vs[k]->batch_streamed()) why = "a verifier streams KV from host memory";
+            else for (int rows = 1; rows <= ver.max_t(); ++rows)
+                if (!vs[k]->batch_rows_held(rows)) { why = "a warmed graph was evicted"; break; }
+        }
+        if (!why.empty()) {
+            (void) cudaGetLastError();
+            for (auto* v : vs) v->clear_batch_graphs();
+            basalt::log::warn("basalt serve", "pipe batch: warm-up stopped after %d row counts: %s", warmed, why.c_str());
+            std::string release_error;
+            if (!pipe_give_back(release_error)) {
+                basalt::log::error("basalt serve", "pipe batch: cannot release the unused chain: %s", release_error.c_str());
+                return 1;
+            }
+        } else {
+            basalt::log::info("basalt serve", "pipe batch: warmed %d row counts above the KV reserve and window headroom", warmed);
+        }
+    }
     return 0;
 }
 
@@ -96,6 +141,7 @@ int QfnEngine::batch_check(basalt::model::Started& started) {
     std::vector<basalt::model::ModelSession*> ss;
     for (const auto& s : started.sessions) ss.push_back(s.get());
     const std::vector<int32_t> prompt(o.tokens.begin(), o.tokens.end());
+    const bool pipe_at_start = pipe_batch_on;
     basalt::model::BatchCheck bc;
     basalt::model::Result r = basalt::model::check_batch(ss.data(), (int) ss.size(), prompt, (int) std::max<int64_t>(o.max_new, 4), n_vocab, bc);
     if (std::string ce; r.ok() && !commit_settle(ce)) r = {basalt::model::Status::Error, ce};
@@ -106,8 +152,14 @@ int QfnEngine::batch_check(basalt::model::Started& started) {
         basalt::log::error("basalt batch", "%s", r.message.c_str());
         return 1;
     }
-    std::printf("batch check: %d windows compared, %d differ: %s\n", bc.compared, bc.differ, bc.differ ? "FAILED" : "PASSED");
-    return bc.differ ? 1 : 0;
+    if (pipe_at_start && multi_gpu && stages.size() == 1 && o.batch > 1 && mtp_on && !df_on && !o.adapt_fixed && !turns &&
+        (bc.staged_compared == 0 || bc.overlap_compared == 0)) {
+        basalt::log::error("basalt batch", "split batch pipeline conformance was not exercised (staged %d, overlapped %d); pipeline may be disabled or out of room",
+                           bc.staged_compared, bc.overlap_compared);
+        return 1;
+    }
+    std::printf("%s", bc.summary().c_str());
+    return bc.failed() ? 1 : 0;
 }
 
 }  // namespace basalt::models::qwen4exp::serve

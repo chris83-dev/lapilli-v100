@@ -115,6 +115,10 @@ public:
     std::function<bool(uint64_t bytes, std::string& err)> graph_room;
     Verifier() = default;
     ~Verifier();
+    /// Return this verifier's graph and window allocations; it cannot run again.
+    void give_back();
+    /// Drop batch graphs while no window is in flight.
+    void clear_batch_graphs();
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     /// Before init: the window's main stream outranks other streams' kernels (a prompt read running beside the windows).
@@ -161,6 +165,17 @@ public:
     /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
     /// experts on the host).
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
+    bool zero_doorbell() const { return ar_on(); }
+    bool batch_streamed() const { return batch_stream_; }
+    bool batch_rows_held(int rows) const {
+        const auto window = exec_bm_.find(bkey(rows));
+        const auto commit = commit_bm_.find(rows);
+        return window != exec_bm_.end() && window->second && commit != commit_bm_.end() && commit->second;
+    }
+    bool capture_batch_rows(int rows, std::string& err) {
+        refresh_ar();
+        return capture_batch(rows, err) && capture_commit_batch(rows, err);
+    }
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
 
@@ -320,6 +335,9 @@ public:
     /// not listed are not touched, so an idle slot keeps its state (a finished conversation it may continue later).
     bool run_slot_segs(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0,
                        PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// Run only this stage; the final stage writes the picks.
+    bool run_slot_segs_one(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0,
+                           PoolMultiFn pool, void* user, int32_t* out, std::string& err, bool piped = false);
     /// Keep the first n_keep[s] (1..lens[s]) rows of segment s: its slot's state advances by those tokens only and
     /// is exactly what a solo commit of that many leaves.
     bool commit_slots(const int* n_keep, std::string& err);
@@ -407,6 +425,8 @@ public:
     bool pair_miss(Verifier& b, PoolMultiFn pool, void* userb, std::string& err);
 
     Verifier* next_stage() const { return next_; }
+    bool continues() const { return next_ != nullptr && le_ < g_->n_layers; }
+    void* next_user() const { return next_user_; }
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
@@ -417,6 +437,7 @@ public:
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     double ms_launch = 0;   ///< host time inside the window graph's launch
+    double ms_stage_run = 0;
     int64_t windows = 0;
     /// --profile: GPU stage times of the windows since the last call (ms per window), as one line; empty when off.
     std::string profile_report();
@@ -542,7 +563,7 @@ private:
     bool capture_batch(int R, std::string& err);
     void collect_profile();   // --profile: add the last window's stamps to prof_sum_
     bool capture_commit_batch(int R, std::string& err);
-    bool stage_batch(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0, std::string& err);
+    bool stage_batch(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0, std::string& err, bool piped);
     basalt::kernels::SamplerParams sampling_ = [] {
         basalt::kernels::SamplerParams s;
         s.greedy = true;

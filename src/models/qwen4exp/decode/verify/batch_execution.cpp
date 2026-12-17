@@ -31,7 +31,7 @@ constexpr uint64_t kBatchGraphBytes = 28ull << 20;
 }
 
 bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0,
-                           std::string& err) {
+                           std::string& err, bool piped) {
     using namespace basalt::kernels;
     if (!commit_flush(err)) return false;
     int R = 0;
@@ -57,6 +57,10 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             return false;
         }
     refresh_ar();
+    if (piped && (!ar_on() || batch_stream_ || !batch_rows_held(R))) {
+        err = "verify: a pipelined window lost its resident experts, resident KV or captured graphs";
+        return false;
+    }
     // a row count's graphs are captured by its first window, with room made for them first (they are never warmed)
     if (graph_room && (exec_bm_[bkey(R)] == nullptr || commit_bm_[R] == nullptr) && !graph_room(kBatchGraphBytes, err)) {
         // the cache cannot give more: a row count that has not run lately gives up its graphs instead
@@ -149,14 +153,14 @@ bool Verifier::dm_stage_places(std::string& err) {
     return true;
 }
 
-bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
-                             PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
+bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
+                                 PoolMultiFn pool, void* user, int32_t* out, std::string& err, bool piped) {
     using namespace basalt::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     if (gs_live_ && !gs_move(false, err)) return false;
     gs_split_ = false;
-    if (!stage_batch(rows, lens, S, tokens, pos, err)) return false;
+    if (!stage_batch(rows, lens, S, tokens, pos, err, piped)) return false;
     const int R = last_t_;   // the window's rows
     const bool dm = dm_ != nullptr && batch_dm_ && R <= dm_rows_;
     if (dm && !dm_begin(err, nullptr)) return false;
@@ -168,6 +172,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    const Clock::time_point run0 = Clock::now();
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);
     if (le != cudaSuccess) {
         if (dm) { release_gpu_waits(5000); (void) peer_released(); }
@@ -237,18 +242,26 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     }
     progress_at("verify batch: waiting for the GPU to finish the window", R);
     const cudaError_t se = cudaStreamSynchronize(cs_);
+    ms_stage_run += ms_since(run0);
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
     if (!ar_plan_intact(err)) return false;
     if (prof_on_) collect_profile();
     ++windows;
-    if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
-    if (!sample_rows(R, err)) return false;
-    for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-    progress_at("decode");
-    progress_beat();
+    if (le_ >= g.n_layers) {
+        if (!sample_rows(R, err)) return false;
+        for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+        progress_at("decode");
+        progress_beat();
+    }
     return true;
+}
+
+bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
+                             PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
+    if (!run_slot_segs_one(rows, lens, S, tokens, pos, pool, user, out, err)) return false;
+    return le_ >= g_->n_layers || next_ == nullptr || next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
 }
 
 bool Verifier::commit_slots(const int* n_keep, std::string& err) {

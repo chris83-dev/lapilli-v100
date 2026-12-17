@@ -14,15 +14,20 @@ namespace basalt::model {
 struct BatchCheck {
     int compared = 0;     ///< windows compared, row by row and their last logits
     int differ = 0;       ///< of them, those whose bits are not the solo window's
+    int unstable = 0;
+    int control_differ = 0;
+    int staged_differ = 0;
+    int overlap_differ = 0;
+    int staged_compared = 0;
+    int overlap_compared = 0;
     std::string report;   ///< one line per batch shape tried
+    bool failed() const { return differ || unstable || control_differ || staged_differ || overlap_differ; }
+    std::string summary() const;
 };
 
-/// Sessions ss[0..n) (n >= 2) of one batching model each read `prompt` from a different start (session i skips its first
-/// i * 7 tokens). Then for `steps` rounds, in several compositions (all sessions in order, in reverse order: another
-/// leader and every segment elsewhere in the call, and each pair), each session's window of 1, 2 or 3 rows (its last
-/// token and drafts that are mostly rejected) runs alone (decode_window) and then as one batch at the same positions;
-/// every row's pick and each window's last logits must be bitwise the solo window's: a row's bits do not depend on the
-/// other rows of its call nor on its place among them. Each session then keeps its first pick. Error: a session failed.
+/// Compare fixed per-session windows from fresh starts: alone twice, in varying batch compositions, and in a control pass.
+/// When supported, also compare staged calls with the company pass and alternating disjoint calls with the alone reference
+/// while one stage 0 overlaps the previous call's stage 1. Each window commits its first row.
 Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& prompt, int steps, int64_t n_vocab, BatchCheck& out);
 
 /// The mixed-step check: a prompt read and decode windows in the same step. Session ss[0] reads a prompt of several chunks of

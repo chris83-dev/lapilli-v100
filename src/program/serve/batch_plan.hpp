@@ -23,6 +23,20 @@ inline int drafts_ahead(int T, int most) {
     return std::clamp(std::max(T, 2), 1, most - 1);
 }
 
+/// Whether the wide speculative budget can hold every active slot and this microbatch's anchors.
+inline bool split_pipeline_wide_eligible(int total_rows, int active_slots, int local_slots) {
+    return total_rows > 0 && active_slots <= total_rows && local_slots <= total_rows / 2;
+}
+
+/// A pipeline round shares its total row budget between two microbatches. Neither may exceed half
+/// the budget. Without speculation every slot takes exactly its anchor row.
+inline int split_pipeline_row_budget(int total_rows, int local_slots, int active_slots, bool spec = true) {
+    if (!spec) return local_slots;
+    return std::max(local_slots, std::min(total_rows / 2,
+        (total_rows * local_slots + active_slots - 1) / active_slots));
+}
+
+
 /// The most rows each active slot's window may take in a batch of `cap` rows. joint[i][k] is the chance slot i's drafts
 /// 0..k are all kept. With no more slots than rows, one pass serves them all: each slot takes one row, then each further
 /// row goes to the slot whose next draft is likeliest kept (the earlier slot on a tie), and rows no draft wants go round

@@ -221,6 +221,8 @@ public:
     /// decode_batch_stage0 runs on card 0 (main thread) while decode_batch_stage1 of an earlier microbatch runs
     /// concurrently on card 1 (worker thread). Default false: standard serial decode_batch.
     virtual bool split_pipeline_capable() const { return false; }
+    /// Whether the diagnostic may overlap disjoint staged calls on two chains.
+    virtual bool split_pipeline_overlap_check() const { return false; }
     /// True when the drafter lives on card 1 (head card) rather than card 0,
     /// so draft_batch runs while card 1 is idle before launching the next microbatch's stage 1.
     virtual bool split_pipeline_draft_on_stage1() const { return false; }
@@ -240,6 +242,11 @@ public:
     /// Marks whether another microbatch's card-1 stage 1 is concurrently in flight, so card-0 drafting skips
     /// card-1 work that stage 1 owns.
     virtual void set_split_pipeline_overlap(bool) {}
+    /// Total speculative rows for a split pipeline round, or 0 to use the ordinary batch policy.
+    /// Each microbatch is separately limited to half this budget.
+    virtual int split_pipeline_spec_rows() const { return 0; }
+    /// Marks drafting for a planned split-pipeline microbatch.
+    virtual void set_split_pipeline_drafting(bool) {}
     /// Before each batch round, with the `running` slots about to run (this one among them, the first): the model's upkeep
     /// between rounds (an expert tier that follows what the slots route); a failure ends the round.
     virtual Result round_begin(int running) {
@@ -437,6 +444,8 @@ public:
         (void) rows; (void) n_rows; (void) pos; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }
+    /// Admit a cold exclusive prompt and its first decode window; models may defer backing after checking the full fit.
+    virtual Result kv_admit(int64_t positions) { return kv_back(positions); }
 };
 
 /// A model and its sessions.  Its start runs in three steps (ModelAdapter::start): the model's plan, the one pass that

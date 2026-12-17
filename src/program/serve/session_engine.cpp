@@ -754,10 +754,11 @@ public:
     }
     /// Slot `b`'s session backs `positions` positions; while the experts want room back (pool_yield) or the pool is short,
     /// idle conversations (other than b's, the solo one only with `solo`) leave VRAM. Refused when none is left to go.
-    basalt::model::Result pool_back(int b, int64_t positions, bool solo) {
+    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool admit = false) {
         basalt::model::ModelSession& s = *sessions_[(size_t) b];
         const bool yielded = pool_yield(b, positions, solo);
-        basalt::model::Result r = s.kv_back(positions);
+        const auto back = [&] { return admit ? s.kv_admit(positions) : s.kv_back(positions); };
+        basalt::model::Result r = back();
         if (r.ok() && yielded) s.kv_room_take();
         if (r.status != basalt::model::Status::Refused) return r;
         bool noted = false;
@@ -767,7 +768,7 @@ public:
                                   (long long) positions, s.kv_pool_line().c_str());
             noted = true;
             pool_park(idle.second);
-            r = s.kv_back(positions);
+            r = back();
             if (r.status != basalt::model::Status::Refused) return r;
         }
         return r;
@@ -1379,7 +1380,15 @@ bool SessionRuntime::next_batch_window() {
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
         for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
             const BSlot& y = bs[(size_t) *it];
-            if (!y.active || y.swapped || !swap_out(*it)) continue;
+            if (!y.active || y.swapped) continue;
+            bool job_in_flight = false;
+            for (int s = 0; s < (int) bs.size() && !job_in_flight; ++s) job_in_flight = pipeline_slot_inflight(s);
+            if (!drain_split_pipeline()) return false;
+            if (job_in_flight) {
+                r = pool_back(b, want, true);
+                if (r.status != basalt::model::Status::Refused) continue;
+            }
+            if (!y.active || !swap_out(*it)) continue;
             r = pool_back(b, want, true);
         }
         const bool waited = (size_t) b < was.size() && !was[(size_t) b];
@@ -1415,17 +1424,23 @@ bool SessionRuntime::next_batch_window() {
     return ok;
 }
 
-// A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
-// cannot back, or one while running slots wait for room, answers BWAIT: the server keeps the request queued until a slot
-// ends.
+// Check room for a request's prompt and first window before anything moves for it; a cold exclusive prompt may defer
+// backing. A batch admission the pool cannot fit, or one while running slots wait for room, answers BWAIT until a slot ends.
 Flow SessionRequest::admit_room() {
     const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
     const int cap = ppl != nullptr ? max_verify_window() : max_window();
     const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
+    // Restoration and concurrent work require the entire request backed before any state moves.
+    bool cold = !geni && ppl == nullptr && !rt_.batch_running() && !rt_.live_ok && rt_.checks.empty() &&
+                rt_.conversations->size() == 0 && (!rt_.disk.enabled() || rt_.disk.stats().files == 0);
+    for (size_t i = 0; cold && i < rt_.bs.size(); ++i) {
+        const auto& sl = rt_.bs[i];
+        cold = !sl.cached && !sl.partial && sl.checks.empty() && !rt_.pipeline_slot_inflight((int) i);
+    }
     basalt::model::Result r;
     if (batch && rt_.pool_waiting() > 0) r = {basalt::model::Status::Refused, "running slots wait for room"};
-    else r = rt_.pool_back(b, want, b != 0);
+    else r = rt_.pool_back(b, want, b != 0, cold);
     if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want);
     if (r.ok()) return Flow::proceed;
     if (r.status != basalt::model::Status::Refused) {
@@ -1739,7 +1754,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
 // same request goes on from there when it is admitted again (request_restore.cpp), reading the same chunks it would have.
 bool SessionRequest::yield_admission() {
     const int b = runtime_.admit_slot;
-    if (b <= 0 || ppl != nullptr) return false;   // slot 0 is the solo session's
+    if (b <= 0 || ppl != nullptr) return false;
     {
         std::lock_guard<std::mutex> lk(runtime_.in_mu);
         const std::string want = "BYIELD " + std::to_string(b);

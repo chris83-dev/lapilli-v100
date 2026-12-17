@@ -4,6 +4,7 @@
 #include "program/serve/batch_identity.hpp"
 #include "program/serve/batch_plan.hpp"
 #include "program/serve/prompt_window.hpp"
+#include "models/qwen4exp/serve/pipe_budget.hpp"
 #include "basalt/model/prefill_yield.hpp"
 
 #include <algorithm>
@@ -245,6 +246,26 @@ int run_batch_plan_test() {
     using Joint = std::vector<std::vector<double>>;
     using Rows = std::vector<int>;
 
+    using basalt::models::qwen4exp::serve::split_mtp_spec_rows;
+    check(split_mtp_spec_rows(16) == 32 && split_mtp_spec_rows(64) == 32,
+          "two chains of at most 16 rows give a 32-row round");
+    check(split_mtp_spec_rows(15) == 30 && split_mtp_spec_rows(8) == 16,
+          "smaller per-chain allocations limit both microbatches");
+    using basalt::models::qwen4exp::serve::pipe_graph_room;
+    using basalt::models::qwen4exp::serve::verify_rows;
+    using basalt::models::qwen4exp::serve::wide_verify_mib;
+    check(verify_rows(8, 8, true) == 16 && verify_rows(8, 8, false) == 8 &&
+          wide_verify_mib(8, 8, true) == 96 && wide_verify_mib(8, 8, false) == 0,
+          "wide verifier reserves 16 per chain; fallback keeps the original allocation");
+    check(verify_rows(24, 8, true) == 24 && verify_rows(8, 40, true) == 40 &&
+          verify_rows(24, 8, false) == 24 && verify_rows(8, 40, false) == 40 &&
+          verify_rows(80, 8, true) == 64 && verify_rows(8, 80, true) == 64 &&
+          wide_verify_mib(24, 8, true) == 0 && wide_verify_mib(8, 40, true) == 0,
+          "larger configured spec or batch widths are preserved up to the verifier limit");
+    check(pipe_graph_room(150, 60, 50, 40) && !pipe_graph_room(149, 60, 50, 40) &&
+          !pipe_graph_room(59, 60, 0, 0) && !pipe_graph_room(100, 60, 41, 0),
+          "graph capture admits exactly enough room and rejects short or underflowing budgets");
+
     check(drafts_ahead(1, 0) == 0 && drafts_ahead(1, 1) == 0 && drafts_ahead(4, 1) == 0,
           "drafts_ahead returns 0 when max_window <= 1 without clamp UB");
     check(drafts_ahead(1, 2) == 1 && drafts_ahead(1, 8) == 2 && drafts_ahead(5, 8) == 5 && drafts_ahead(10, 8) == 7,
@@ -373,6 +394,43 @@ int run_batch_plan_test() {
         const std::vector<std::vector<double>> half = {{0.8, 0.7, 0.35, 0.2}, {0.8, 0.7, 0.35, 0.2}};
         check(batch_confident_shares(half, 4, 8, 4) == Rows({3, 3}),
               "batch_confident_shares: active_slots preserves full-round theta (0.50 vs 0.25)");
+        using basalt::program::serve::split_pipeline_row_budget;
+        using basalt::program::serve::split_pipeline_wide_eligible;
+        check(split_pipeline_wide_eligible(32, 32, 16) &&
+              !split_pipeline_wide_eligible(32, 33, 16) &&
+              !split_pipeline_wide_eligible(32, 32, 17) &&
+              !split_pipeline_wide_eligible(0, 8, 4),
+              "wide policy falls back to ordinary pipeline above total or microbatch anchor limits");
+        check(split_pipeline_wide_eligible(24, 24, 12) &&
+              !split_pipeline_wide_eligible(24, 25, 12) &&
+              !split_pipeline_wide_eligible(24, 24, 13),
+              "a narrower verifier similarly falls back at its own capacity");
+        check(split_pipeline_row_budget(32, 2, 5, true) == 13 &&
+              split_pipeline_row_budget(32, 3, 5, true) == 16 &&
+              split_pipeline_row_budget(32, 2, 5, false) == 2 &&
+              split_pipeline_row_budget(32, 3, 5, false) == 3,
+              "five sessions: speculation gives proportional rows; without it each slot gets one");
+        check(split_pipeline_row_budget(32, 4, 8, true) == 16 &&
+              split_pipeline_row_budget(32, 1, 8, true) == 4 &&
+              split_pipeline_row_budget(32, 4, 8, false) == 4 &&
+              split_pipeline_row_budget(32, 1, 8, false) == 1,
+              "eight sessions: speculation decision applies to balanced and uneven microbatches");
+        check(split_pipeline_row_budget(24, 2, 5, true) == 10 &&
+              split_pipeline_row_budget(24, 3, 5, true) == 12 &&
+              split_pipeline_row_budget(24, 4, 8, false) == 4,
+              "narrow verifier: speculation obeys the same budget and off keeps only anchors");
+        for (const Rows rows : {Rows{7, 7, 6, 6, 6}, Rows(8, 4)}) {
+            const Groups groups = split_pipeline_groups(rows, 32);
+            int total = 0;
+            for (int r : rows) total += r;
+            bool bounded = groups.size() == 2 && sound(rows, groups, 32);
+            for (const auto& group : groups) {
+                int micro_rows = 0;
+                for (size_t i : group) micro_rows += rows[i];
+                bounded = bounded && micro_rows > 0 && micro_rows < total;
+            }
+            check(total == 32 && bounded, "32-row round splits into sound, smaller pipeline microbatches");
+        }
     }
 
     {   // GroupPolicy: the groups a round takes follow what the rounds measured

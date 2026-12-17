@@ -20,6 +20,9 @@ public:
     int batch_rows() const override;
     int round_rows(int slots) const override;
     bool measured_rounds() const override { return true; }
+    bool split_pipeline_overlap_check() const override { return batch_stage0_capable(); }
+    int split_pipeline_spec_rows() const override;
+    void set_split_pipeline_drafting(bool on) override { pipe_drafting_ = on; }
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
@@ -40,6 +43,7 @@ public:
 
     // the cells and the running state
     basalt::model::Result kv_back(int64_t positions) override;
+    basalt::model::Result kv_admit(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     int64_t kv_bytes() const override;
@@ -89,6 +93,13 @@ protected:
     bool batch_captured() const override { return false; }
     void batch_take(const basalt::model::BatchView& v, int i) override;
     const int32_t* batch_draw(const basalt::model::BatchView& v, int i, std::string& err) override;
+    bool batch_stage0_capable() const override;
+    cudaStream_t batch_stream_stage0() const override;
+    cudaStream_t batch_stream_stage1() const override;
+    bool batch_reserve_stage0(const basalt::model::DecodeRequest& r, std::string& err) override;
+    bool batch_reserve_stage1(const basalt::model::DecodeRequest&, std::string&) override { return true; }
+    bool batch_forward_stage0(const basalt::model::BatchView& v, std::string& err) override;
+    bool batch_forward_stage1(const basalt::model::BatchView& v, std::string& err) override;
 
 private:
     friend class QfnEngine;
@@ -96,6 +107,8 @@ private:
     const int b_;
     // its segment of the last window: first row, rows, position, whether the drafts were its drafter's, the rows kept
     int r0_ = 0, rows_ = 0, kept_ = 0;
+    mutable bool pipe_image_paused_ = false;
+    int chain_ = 0;
     int64_t pos0_ = 0;
     bool own_ = false;
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
@@ -108,7 +121,10 @@ private:
     int n_dr_ = 0;
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
+    bool pipe_drafting_ = false;
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
+    int64_t prefill_target_ = 0;
+    int64_t prefill_backed_ = 0;
 };
 
 }  // namespace basalt::models::qwen4exp::serve

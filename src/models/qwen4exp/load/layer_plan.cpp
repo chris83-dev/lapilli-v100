@@ -1,5 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "../serve/pipe_budget.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -11,6 +12,7 @@ int layer_plan(Context& context) {
     auto& split_devs = *context.split_devs;
     auto& multi_gpu = *context.multi_gpu;
     auto& pipe_want = *context.pipe_want;
+    auto& pipe_batch_want = *context.pipe_batch_want;
     auto& kPairMibLater = *context.kPairMibLater;
     auto& err = *context.err;
     auto& g = *context.g;
@@ -41,14 +43,17 @@ int layer_plan(Context& context) {
     const int64_t kWindowMib = 96;       // the verify windows, with margin
     const int64_t kDrafterMib = 1000;    // the MTP drafter and its copy of the head, on the first stage
     const int64_t kHeadMib = 600;        // the head, on the last stage
-    auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
+    auto stage_room = [&, split_pf_mib](int dev, bool later, int64_t extra_mib) -> int64_t {
         const basalt::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
         if (const cudaError_t e = basalt::core::gpu_mem_info(&fb, &tb); e != cudaSuccess)
             basalt::log::warn("basalt generate", "layer split: CUDA%d free memory: %s", dev < 0 ? 0 : dev,
                          cudaGetErrorString(e));
-        const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? kWindowMib + (pipe_want ? kPairMibLater : 0) : 0) +
-                                 extra_mib) << 20;
+        const int64_t wide_mib = serve::wide_verify_mib(o.spec, o.batch, pipe_batch_want && !o.mtp.empty() && o.dflash2.empty());
+        // The shared reserve already includes the first card's second chain. Replace it on later stages.
+        const int64_t pair_delta = later && (pipe_want || pipe_batch_want) ? kPairMibLater - serve::kPipeReserveMib : 0;
+        const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? kWindowMib : 0) +
+                                 pair_delta + wide_mib + extra_mib) << 20;
         return std::max<int64_t>((int64_t) fb - reserve, 0);
     };
     if (multi_gpu || *context.split_same) {
@@ -62,7 +67,9 @@ int layer_plan(Context& context) {
         in.skip = &skip;
         in.g = &g;
         in.k = K;
-        in.max_context = o.max_context;
+        // the cut counts each session at the elastic KV's base cells when that is on (approximate: the rest is the tail)
+        const int64_t kv_cells = elastic_kv_floor(context);
+        in.max_context = kv_cells > 0 ? kv_cells : o.max_context;
         in.room = [&, ns](size_t i) -> uint64_t {
             return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? kDrafterMib : i + 1 == ns ? kHeadMib : 0);
         };

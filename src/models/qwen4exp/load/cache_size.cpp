@@ -1,6 +1,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "../serve/admission.hpp"
+#include "../serve/pipe_budget.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -65,7 +67,7 @@ int cache_size(Context& context) {
             (void) cudaSetDevice(d0);
         }
         (void) cudaGetLastError();
-        const int max_t = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
+        const int max_t = serve::verify_rows(o.spec, o.batch, false);   // peer mode cannot use the layer-split pipeline
         const int64_t hs = native_head.loaded()
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd, max_t,
                                                     d0, o.peer_device) : 0;
@@ -100,6 +102,9 @@ int cache_size(Context& context) {
         // a server allocates its verify windows after the cache is sized: they come out of the reserve too, so the
         // free VRAM after loading is the reserve itself
         int64_t late_b = o.serve ? (kWindowMib << 20) : 0;
+        const int64_t wide_b = o.serve
+            ? serve::wide_verify_mib(o.spec, o.batch, *context.pipe_batch_want && !o.mtp.empty() && o.dflash2.empty()) << 20 : 0;
+        late_b += wide_b;
         // the pool's batch windows hold more rows than a solo window: their device buffers (per-layer rows of the recurrent
         // layers, the router and expert tables) grow with the rows, and are allocated after the cache like the solo ones
         constexpr int64_t kWindowRowMib = 6;
@@ -113,15 +118,14 @@ int cache_size(Context& context) {
         int64_t late_room = 0;
         {
             const char* ml = std::getenv("CUDA_MODULE_LOADING");
-            constexpr int64_t kLazyKernelsMib = 96;
             constexpr int64_t kSlotWindowsMib = 24;   // one session's solo windows, or the batch windows
-            if (o.serve || ml == nullptr || std::strcmp(ml, "EAGER") != 0) late_room += kLazyKernelsMib << 20;
+            if (o.serve || ml == nullptr || std::strcmp(ml, "EAGER") != 0) late_room += serve::kLazyKernelsMib << 20;
             // a batch window's graphs (one per row count) are captured by their first window, with room made from the cache
             // then (QfnEngine::graph_room): a start holds none back, whatever the slots
             if (o.serve && o.batch >= 2 && slot0_is_solo) late_room += kSlotWindowsMib << 20;
         }
-        const int64_t reserve_b = std::max<int64_t>((int64_t) o.vram_reserve_mib << 20,
-                                                    late_room + ((int64_t) vram_floor_mib() << 20));
+        int64_t reserve_b = std::max<int64_t>((int64_t) o.vram_reserve_mib << 20,
+                                              late_room + ((int64_t) vram_floor_mib() << 20));
         // the GDN mixer split by key head loads CUDA0's share of the GDN layers after the cache is sized
         if (o.peer_device >= 1) {
             int d0 = 0;
@@ -134,7 +138,8 @@ int cache_size(Context& context) {
             std::string ce;
             if (basalt::core::conversation_state_sizes(g, zc, ce)) late_b += (int64_t) zc.gdn;
         }
-        const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
+        const auto base_bytes = [&] { return reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b; };
+        double mapped_per_gib = 0.0;
         // the RAM copy of the experts the cache does not hold is page-locked and mapped, which takes device memory per
         // GiB mapped: a 1 GiB probe gives the rate, applied to the experts that stay out of the cache
         if (o.serve && o.resident_cpu_experts && expert_total_bytes > 0) {
@@ -146,16 +151,30 @@ int cache_size(Context& context) {
             if (cudaHostAlloc(&probe, pb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
                 basalt::core::gpu_mem_info(&f1, &t0);
                 cudaFreeHost(probe);
-                const double per_gib = f0 > f1 ? (double) (f0 - f1) : 0.0;
-                const double outside = std::max(0.0, (double) expert_total_bytes -
-                                                         (double) std::max<int64_t>((int64_t) free_b - base_b, 0));
-                late_b += (int64_t) (per_gib * outside / (double) pb);
+                mapped_per_gib = f0 > f1 ? (double) (f0 - f1) : 0.0;
             }
             cudaGetLastError();
         }
-        const int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
+        const auto mapped_bytes = [&] {
+            const double outside = std::max(0.0, (double) expert_total_bytes -
+                                                     (double) std::max<int64_t>((int64_t) free_b - base_bytes(), 0));
+            return (int64_t) (mapped_per_gib * outside / (double) (1ull << 30));
+        };
+        int64_t reserve = base_bytes() + mapped_bytes();
         const int64_t blob = (int64_t) cache_slot_bytes;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
+        if (multi_gpu && *context.pipe_batch_want && serve::partial_pipe()) {
+            reserve += serve::partial_graph_mib(serve::verify_rows(o.spec, o.batch, !o.mtp.empty() && o.dflash2.empty())) << 20;
+            slots = ((int64_t) free_b - reserve) / blob;
+        } else if (multi_gpu && *context.pipe_batch_want && slots < (*context.split_at)[0] * g.n_expert) {
+            *context.pipe_batch_want = false;
+            o.vram_reserve_mib -= serve::kPipeReserveMib;
+            reserve_b = std::max<int64_t>((int64_t) o.vram_reserve_mib << 20, late_room + ((int64_t) vram_floor_mib() << 20));
+            late_b -= wide_b;
+            reserve = base_bytes() + mapped_bytes();
+            slots = ((int64_t) free_b - reserve) / blob;
+            basalt::log::info("basalt generate", "pipe batch: off: CUDA0 cannot hold all experts");
+        }
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         // a reserve raised to hold the late room says what was asked
@@ -166,7 +185,7 @@ int cache_size(Context& context) {
         basalt::log::info("basalt generate", "expert cache auto: %.2f GiB free, %d MiB reserved%s (+%lld MiB for the "
                              "draft head, +%lld MiB for what loads after) -> %d slots",
                      (double) free_b / 1073741824.0, (int) (reserve_b >> 20), raised.c_str(), (long long) (mtp_bind >> 20),
-                     (long long) (late_b >> 20), o.expert_cache);
+                     (long long) ((late_b + mapped_bytes()) >> 20), o.expert_cache);
         // The batch slots' sessions came out of the same VRAM: say when that leaves the cache short of the expert set
         // (experts then swap in and out per token) or of half of what it would hold without them.
         if (slot_kv_cuda0 > 0) {
@@ -239,8 +258,19 @@ int cache_size(Context& context) {
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
         const int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
-        const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
-        const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
+        int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib +
+                           serve::wide_verify_mib(o.spec, o.batch, *context.pipe_batch_want && !o.mtp.empty() && o.dflash2.empty())) << 20;
+        int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
+        if (*context.pipe_batch_want && serve::partial_pipe()) {
+            reserve += serve::partial_graph_mib(serve::verify_rows(o.spec, o.batch, !o.mtp.empty() && o.dflash2.empty())) << 20;
+            fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
+        } else if (*context.pipe_batch_want && std::min<int64_t>(o.expert_cache, fit) < (*context.split_at)[0] * g.n_expert) {
+            *context.pipe_batch_want = false;
+            o.vram_reserve_mib -= serve::kPipeReserveMib;
+            reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
+            fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
+            basalt::log::info("basalt generate", "pipe batch: off: CUDA0 cannot hold all experts");
+        }
         if (o.expert_cache > fit) {
             // a WARNING that names the knob: the user asked for this size, and gets fewer slots
             basalt::log::warn("basalt generate", "layer split: --expert-cache %d leaves no room for the "

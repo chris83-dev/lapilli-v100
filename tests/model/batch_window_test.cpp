@@ -44,6 +44,35 @@ int main() {
     r[1].n_tokens = 0;
     check(!w.build(r, 3, 8, 4096, err), "an empty window refused");
 
+    // Aggregate verifier rows retain their session mapping at wide capacity.
+    for (const int count : {1, 5, 8}) {
+        std::vector<int32_t> ids((size_t) count * 4);
+        std::vector<DecodeRequest> req((size_t) count);
+        for (int i = 0; i < count; ++i) {
+            for (int j = 0; j < 4; ++j) ids[(size_t) i * 4 + j] = 100 * i + j;
+            req[(size_t) i].tokens = ids.data() + 4 * i;
+            req[(size_t) i].n_tokens = 4;
+            req[(size_t) i].pos = 20 * i;
+        }
+        BatchWindow wide;
+        const bool built = wide.build(req.data(), count, 32, 4096, err);
+        bool mapped = built && wide.rows == 4 * count;
+        if (built) {
+            const auto table = wide.device_segs();
+            for (int i = 0; i < count; ++i)
+                for (int j = 0; j < 4; ++j) {
+                    const int row = 4 * i + j;
+                    mapped = mapped && wide.tokens[(size_t) row] == 100 * i + j &&
+                             wide.positions[(size_t) row] == 20 * i + j &&
+                             bk::seg_of(table, row) == i && bk::seg_first(table, row) == 4 * i;
+                }
+        }
+        check(mapped, "wide verifier keeps each session's tokens, positions and segment");
+        if (count > 3)
+            check(!wide.build(req.data(), count, 12, 4096, err),
+                  "a tail with twelve rows refuses a larger aggregate window");
+    }
+
     basalt::model::GraphLru<std::unique_ptr<int>> lru(2);
     lru.insert({1}, std::make_unique<int>(1));
     lru.insert({2}, std::make_unique<int>(2));

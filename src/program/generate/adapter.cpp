@@ -490,8 +490,8 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
                                                                        started.model->desc().n_vocab, bc);
             std::printf("%s", bc.report.c_str());
             if (!r.ok()) return fatal_start_error(r.message);
-            std::printf("batch check: %d windows compared, %d differ: %s\n", bc.compared, bc.differ, bc.differ ? "FAILED" : "PASSED");
-            if (bc.differ) return 1;
+            std::printf("%s", bc.summary().c_str());
+            if (bc.failed()) return 1;
             // a prompt read beside decode windows: neither changes the other's bits (a model whose grid chunks read between the
             // rounds, not beside them, has no such step)
             if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0 || ss[0]->prefill_beside_rows() > ss[0]->prefill_window_rows()) return 0;

@@ -1817,6 +1817,21 @@ void dsa_indexer_topk_merge(const float* iq, const float* iweights, const uint8_
     cudaStream_t st = (cudaStream_t) stream;
     if (idx_dim == 128 && idx_heads <= 64) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+        // (Lapilli) __CUDA_ARCH__ is never defined on the host pass, so the guard above selects this
+        // branch for every target arch: ask the runtime whether the tensor-core kernel actually has
+        // an image here before launching it, and let a build without one (Volta sm_70) keep the
+        // fast128 kernel below. Precedent: mma_smem_ready gates the mHC/MLA mma512 dispatches. The
+        // probe failure is expected on sm_70 and sets the per-thread last error: swallow it, or the
+        // next sticky cudaGetLastError() consumer inherits this red herring (the original bug report).
+        // The cache is once-per-process: fine on a homogeneous fleet, must key on the device if
+        // mixed-arch hosts ever share one process.
+        static const bool tc128_usable = [] {
+            cudaFuncAttributes attr;
+            const bool ok = cudaFuncGetAttributes(&attr, dsa_indexer_score_tc128_kernel<true>) == cudaSuccess;
+            (void) cudaGetLastError();
+            return ok;
+        }();
+        if (tc128_usable) {
         const int n_ty = (n_tokens + kIdxTcTok - 1) / kIdxTcTok;
         const int xblocks = n_ty <= 1 ? 140 : n_ty <= 4 ? 70 : 32;
         if (fp8) {
@@ -1827,6 +1842,11 @@ void dsa_indexer_topk_merge(const float* iq, const float* iweights, const uint8_
             bk::launch_pdl(dsa_indexer_score_tc128_kernel<false>, dim3(xblocks, n_ty), dim3(kIdxTcThreads), 0, st,
                            iq, iweights, idx_k_cache, pos, n_tokens, idx_heads, top_k, win_size, scores_buf,
                            scores_stride);
+        }
+        } else {
+        const int xblocks = n_tokens <= 2 ? 128 : 64;
+        bk::launch_pdl(dsa_indexer_score_fast128_kernel, dim3(xblocks, n_tokens), dim3(256), 0, st, iq, iweights,
+                       idx_k_cache, pos, idx_heads, top_k, win_size, fp8, scores_buf, scores_stride);
         }
 #else
         const int xblocks = n_tokens <= 2 ? 128 : 64;

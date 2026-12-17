@@ -106,3 +106,29 @@ Concurrent greedy requests of 256 tokens, aggregate tok/s:
 | Qwen3.6-35B-A3B | | 1,362 | 2,266 | 2,084 |
 
 On the RTX 5060 Ti alone: 124 tok/s conversation, 200 structured output, 130 prose.
+
+## Layer split with elastic KV on two V100s
+
+`--gpu-mode split` backs each session's first cells on every card and gives the rest of its K/V to that card's expert cache as an elastic tail. Each card has its own cache and its own KV side. A request that needs more cells takes them from the cache of every card, and idle conversations give them back. The start log has one `kv` line per card, and the slot line names each stage cache.
+
+With two cards, an MTP drafter and at least two running slots, the server can overlap two groups of decode windows across
+the split. It does so automatically when each card holds every expert of its layers, the slots' KV is resident and the
+window graphs fit; `--adapt-fixed` and DFlash do not use this pipeline. Prompt reads and expert swaps can pause it.
+Vision can stay enabled for text-only requests, but a round containing a slot with image positions runs without the
+pipeline. Once that slot is no longer in the round, eligible text-only rounds can pipeline again.
+
+When elastic KV needs room that would take expert-cache slots, the second batch chain gives up its device memory when it
+is safe to do so. The server continues without the batch pipeline, which stays off until restart; the log reports the
+give-back. The `basalt batch` line also reports how many windows used the pipeline.
+
+Measured on 2 x Tesla V100-SXM2-16GB (NVLink, P2P off), the NVFP4 pack, `--max-context 750000`, 5 slots, MTP drafter on, against `--gpu-mode peer`:
+
+| | peer | split |
+| --- | ---: | ---: |
+| 1 conversation, decode (tok/s) | 104 | 111-123 |
+| 4 conversations, total (tok/s) | 94-98 | 96-101 |
+| 50k-token prompt, first token (s) | 12.3 | 15.6 |
+| Main / second card utilisation | 95% / 19% | 48% / 54% |
+| Main / second card power | 178 W / 71 W | 131 W / 138 W |
+
+With `--vram-reserve-mib 5500` to force the pressure, five 16k-token prompts at the same time shrank each card's cache (4528 to 3859 slots on CUDA0) with no refused request, and a needle in a 12k-word prompt came back correctly after the shrinks. Not tested: more than two cards and images.

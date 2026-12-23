@@ -72,12 +72,6 @@ bool Engine::zero_slot(int b, std::string& e) {
 
 // ---- the elastic KV
 
-// The cells slot state `u` needs for `positions`: the positions and the next window.
-static int64_t cells_needed(const basalt::core::SessionState& u, int64_t positions) {
-    constexpr int MR = basalt::kernels::kVerifySegMaxT;   // a slot's window
-    return std::min<int64_t>(positions + 2 * MR + 64, u.max_cells);
-}
-
 // The cells a slot backs for `positions`. A pool slot backs what it needs and as many again as it holds, at least a quarter
 // of kKvGrowCells and at most kKvGrowCells more, so a conversation that grows maps its cells a few times (each map waits for
 // the work in flight and moves experts) while a short one holds little of the expert cache; the solo session takes

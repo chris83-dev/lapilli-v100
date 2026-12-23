@@ -517,6 +517,51 @@ bool Engine::peer_due_apply(std::string& e) {
     return true;
 }
 
+// What a read admitted beside slots that hold cells needs of the cache to keep the layer split: it needs a long prompt's cells at
+// once (a window's grow needs a few more than its slot holds), and the cache goes down only as far as the smallest chunk the split
+// reads across needs, not to the floor of a 256-token chunk, which reads on CUDA0 alone in chunks of that size while the other
+// slots starve behind it.  Short of that it waits for room as for any refused fit (the slots beside it end and give their
+// cells back); with no slot beside it, or no split, the cache goes down to its floor so any prompt can be read.
+int64_t Engine::kv_admission_floor(const KvSide& sd, const basalt::core::SessionState& s, int64_t new_cells) {
+    const int64_t split_floor = sd.idx == 0 && o.batch > 1 ? split_floor_slots() : 0;
+    const int peers = sd.idx == 0 && o.batch > 1 ? peers_with_cells(sd, s) : 0;
+    return admission_floor_slots(cache_floor_slots_side(sd), split_floor, new_cells, kReadCells, peers);
+}
+
+// Whether to back slot b's cells for `positions` positions one step at a time as the prompt reads (Session::kv_admit): some side
+// takes from its expert cache for them, and every side holds them as the room is now (the free VRAM above the reserve, the
+// window graphs' room and what the read's kernels load later, then the cache's elastic tail down to the floor a read keeps).
+// This is the check of the last step, which needs the most.  False backs the whole up front: where it fits in free VRAM steps
+// keep nothing for the cache, a fit that does not hold is refused before the read, and a reproducible start plans its KV
+// budget for whole requests.
+bool Engine::kv_can_back(int b, int64_t positions) {
+    if (kv_floor <= 0 || o.reproducible) return false;
+    const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+    bool takes_cache = false;
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        const KvSide sd = kv_side(k);
+        basalt::core::SessionState& s = stage_state((size_t) k, b);
+        if (positions > s.max_cells) return false;
+        const int64_t need = cells_needed(s, positions);
+        const int64_t held = basalt::core::session_kv_cells(s);
+        if (need <= held) continue;
+        const int64_t cells = std::min<int64_t>(o.batch > 0 ? need : std::max<int64_t>(need, kv_floor), s.max_cells);
+        const int64_t add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
+        if (add <= 0) continue;
+        const int64_t room = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() +
+                                                           (kLazyKernelsMib << 20));
+        if (add <= room) continue;
+        takes_cache = true;
+        const basalt::core::ExpertCache& cache = *sd.cache;
+        if (!cache.segmented() || cache.elastic_bytes() <= 0) return false;
+        const int64_t keep = std::max<int64_t>(0, (cache.mapped_bytes() - (add - room)) / gran * gran);
+        const int64_t full = (cache.full_bytes() + gran - 1) / gran * gran;
+        if (keep < full - cache.elastic_bytes() || cache.slots_after_shrink(keep) < kv_admission_floor(sd, s, cells - held))
+            return false;
+    }
+    return takes_cache;
+}
+
 // `shrink` false: only VRAM that is free now (a prompt read is running beside the windows, its loan in the
 // cache's last slots) - false with `e` empty when that is not enough
 // `min_cells`: when `cells` would take the cache below its floor, as many as leave it, down to these
@@ -582,14 +627,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
 
     bool drained = false;
     bool driver_oom = false;
-    // A read admitted beside slots that hold cells keeps the layer split: it needs a long prompt's cells at once (a window's
-    // grow needs a few more than its slot holds), and the cache goes down only as far as the smallest chunk the split reads
-    // across needs, not to the floor of a 256-token chunk, which reads on CUDA0 alone in chunks of that size while the other
-    // slots starve behind it.  Short of that it waits for room as for any refused fit (the slots beside it end and give their
-    // cells back); with no slot beside it, or no split, the cache goes down to its floor so any prompt can be read.
-    const int64_t split_floor = sd.idx == 0 && o.batch > 1 ? split_floor_slots() : 0;
     const int64_t read_new = (min_cells > 0 ? min_cells : cells) - had;
-    const int peers = sd.idx == 0 && o.batch > 1 ? peers_with_cells(sd, s) : 0;
     for (int shrink_pass = 0;; ++shrink_pass) {
         add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
         if (add <= 0) break;
@@ -636,7 +674,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         auto keep_for = [&](int64_t a) {
             return std::max<int64_t>(0, (xc.mapped_bytes() - (a - room)) / gran * gran);
         };
-        const int64_t floor = admission_floor_slots(cache_floor_slots_side(sd), split_floor, read_new, kReadCells, peers);
+        const int64_t floor = kv_admission_floor(sd, s, read_new);
         auto leaves_floor = [&](int64_t c) {
             const int64_t a = (int64_t) basalt::core::session_kv_grow_bytes(s, c);
             return a <= room && !driver_oom ? true : xc.slots_after_shrink(keep_for(a)) >= floor;

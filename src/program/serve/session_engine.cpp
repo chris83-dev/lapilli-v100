@@ -1300,13 +1300,15 @@ public:
     }
     /// Slot `b`'s session backs `positions` positions; while the experts want room back (pool_yield) or the pool is short,
     /// idle conversations (other than b's, the solo one only with `solo`) leave VRAM. Refused when none is left to go; an
-    /// error when a window beside one's write failed (pool_park).
-    basalt::model::Result pool_back(int b, int64_t positions, bool solo) {
+    /// error when a window beside one's write failed (pool_park). `admit`: the cold admission of a prompt read, which the
+    /// model may back as the read advances (kv_admit).
+    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool admit = false) {
         basalt::model::ModelSession& s = *sessions_[(size_t) b];
         bool failed = false;
         const bool yielded = pool_yield(b, positions, solo, failed);
         if (failed) return {basalt::model::Status::Error, kBesideFailed};
-        basalt::model::Result r = s.kv_back(positions);
+        const auto back = [&] { return admit ? s.kv_admit(positions) : s.kv_back(positions); };
+        basalt::model::Result r = back();
         if (r.ok() && yielded) s.kv_room_take();
         if (r.status != basalt::model::Status::Refused) return r;
         bool noted = false;
@@ -1318,12 +1320,12 @@ public:
             bool beside_failed = false;
             pool_park(idle.second, false, &beside_failed);
             if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
-            r = s.kv_back(positions);
+            r = back();
             if (r.status != basalt::model::Status::Refused) return r;
         }
         for (const int paused : pool_paused(b)) {   // (Lapilli) then the reads that gave way: each goes on from what it had read
             pool_park(paused, false);
-            r = s.kv_back(positions);
+            r = back();
             if (r.status != basalt::model::Status::Refused) return r;
         }
         return r;
@@ -2106,17 +2108,25 @@ bool SessionRuntime::next_batch_window() {
     return ok;
 }
 
-// A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
-// cannot back, or one while running slots wait for room, answers BWAIT: the server keeps the request queued until a slot
-// ends.
+// Check room for a request's prompt and first window before anything moves for it; a cold exclusive prompt may back its KV as it
+// reads (kv_admit). A batch admission the pool cannot fit, or one while running slots wait for room, answers BWAIT: the server
+// keeps the request queued until a slot ends.
 Flow SessionRequest::admit_room() {
     const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
     const int cap = ppl != nullptr ? max_verify_window() : max_window();
     const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
+    // A restore and work beside the read need the whole request backed before any state moves: only a request with nothing
+    // cached, checkpointed, parked or running beside it is cold.
+    bool cold = !geni && ppl == nullptr && !rt_.batch_running() && !runtime_.live_ok && runtime_.checks.empty() &&
+                runtime_.conversations->size() == 0 && (!runtime_.disk.enabled() || runtime_.disk.stats().files == 0);
+    for (size_t i = 0; cold && i < runtime_.bs.size(); ++i) {
+        const auto& sl = runtime_.bs[i];
+        cold = !sl.cached && !sl.partial && sl.checks.empty() && !runtime_.pipeline_slot_inflight((int) i);
+    }
     basalt::model::Result r;
     if (batch && rt_.pool_waiting() > 0) r = {basalt::model::Status::Refused, "running slots wait for room"};
-    else r = rt_.pool_back(b, want, b != 0);
+    else r = rt_.pool_back(b, want, b != 0, cold);
     if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want, r);
     if (r.ok()) return Flow::proceed;
     if (r.status != basalt::model::Status::Refused) {

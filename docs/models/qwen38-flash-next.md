@@ -50,6 +50,12 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   reserve (with slots, above the window graphs' room too), then from the expert cache's tail. The server's `kv` line states
   the same ceiling in GiB and tokens ([the console log](../running.md#the-console-log)), and `/v1/status` gives its current value as
   `context.elastic_kv_ceiling` (null without elastic KV), so a client can compact a conversation first.
+  A cold prompt of more than 32,768 tokens (nothing cached, parked or running beside it) is checked against every card at its start
+  for the whole prompt and its first window; where the whole would take from an expert cache, it then backs its cells 32,768
+  positions at a time as it reads, so its read keeps the
+  larger expert cache and its wider chunks until the KV needs the room; the read's loan goes back before each step takes the
+  cache's tail. A prompt that does not fit is refused before it reads. A restore, a read beside running slots and `--reproducible`
+  back the whole request at once.
 
 ## Long prompts
 

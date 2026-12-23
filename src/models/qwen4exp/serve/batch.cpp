@@ -174,24 +174,22 @@ bool Engine::round_begin(int running, std::string& e) {
         // held captures nothing)
         int why = 0, why_v = -1, why_r = 0;
         if (!pipe_batch_on || n_stages != 2) why = 1;
-        else if (!mrope_host.empty()) why = 2;
-        else if (xq_stage != 0 || ba_job || !pending.empty()) why = 3;
-        else if (!pipe_experts_home()) why = 7;
+        else if (xq_stage != 0 || ba_job || !pending.empty()) why = 2;
+        else if (!pipe_experts_home()) why = 6;
         else {
             basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
             for (int k = 0; k < 4 && why == 0; ++k) {
-                if (!vs[k]->zero_doorbell()) why = 4;
-                else if (vs[k]->batch_streamed()) why = 5;
+                if (!vs[k]->zero_doorbell()) why = 3;
+                else if (vs[k]->batch_streamed()) why = 4;
                 else
                     for (int R = 1; R <= ver.max_t() && why == 0; ++R)
-                        if (!vs[k]->batch_rows_held(R)) { why = 6; why_r = R; }
+                        if (!vs[k]->batch_rows_held(R)) { why = 5; why_r = R; }
                 if (why != 0) why_v = k;
             }
         }
         pipe_ok_ = why == 0;
         if (pipe_batch_on && !o.diag_batch_check && why != pipe_why_) {   // once per change
-            static const char* const text[8] = {"on", "off: no second chain", "off: pictures are loaded (the image positions reach one chain)",
-                                                "off: an expert swap is in flight", "off: a verifier's windows ring the host (not zero-doorbell)",
+            static const char* const text[7] = {"on", "off: no second chain", "off: an expert swap is in flight", "off: a verifier's windows ring the host (not zero-doorbell)",
                                                 "off: a slot's K/V is streamed", "off: a row count's graphs are not captured",
                                                 "off: experts are out of VRAM"};
             basalt::log::info("basalt batch", "pipe batch: %s (verifier %d of A0 A1 B0 B1, rows %d)", text[why], why_v, why_r);

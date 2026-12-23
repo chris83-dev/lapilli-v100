@@ -403,6 +403,7 @@ private:
     int32_t vis_rope_offset(int b) const { return mrope_host.empty() ? 0 : vis_slot[(size_t) b].off; }
     /// The slot's pictures as given. `rows`: a read of picture rows is ahead, so the slot takes a range of the table; else
     /// it gives its range back and reads the identity rows shifted by its pictures (the rows of every text cell past them).
+    void set_slot_ropes(int b, int32_t off);   ///< the slot's rotary offset, on both chains
     bool vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e);
     /// Fill and upload [min(dirty_from, uploaded_to), need_end) of slot b's M-RoPE range.
     bool vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& e);

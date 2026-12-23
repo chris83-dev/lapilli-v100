@@ -24,6 +24,12 @@ using basalt::model::Status;
 
 // ---- the table's rows
 
+// every batch chain stages the slot's rotary positions from its own copy of the offset
+void Engine::set_slot_ropes(int b, int32_t off) {
+    ver.set_slot_rope_offset(b, off);
+    ver_b.set_slot_rope_offset(b, off);
+}
+
 bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e) {
     SlotVision& sv = vis_slot[(size_t) b];
     const int64_t cells = mrope_cells();
@@ -38,7 +44,7 @@ bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e)
         sv.dirty_from = 0;
         sv.uploaded_to = 0;
         sv.needs_sync = false;
-        ver.set_slot_rope_offset(b, sv.off);
+        set_slot_ropes(b, sv.off);
         if (mtp_on) mtp.set_rope_offset(b, sv.off);
         return true;
     }
@@ -74,7 +80,7 @@ bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e)
     sv.imgs = std::move(imgs);
     sv.range = range;
     sv.off = (int32_t) (range * cells);
-    ver.set_slot_rope_offset(b, sv.off);
+    set_slot_ropes(b, sv.off);
     if (mtp_on) mtp.set_rope_offset(b, sv.off);
     return true;
 }
@@ -248,7 +254,8 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     // the encoder runs on the main card: make it current for the whole borrow, refill and table upload (the caller's
     // thread may have been left on a stage's device).  The stage cards are touched only by the res_upload below.
     const basalt::core::OnDevice on_main(0);
-    if (!ver.wait_commit(e) || !finish_loan_return(true, e)) return false;
+    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !finish_loan_return(true, e))
+        return false;
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }

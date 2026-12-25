@@ -787,6 +787,8 @@ class EveryOption(unittest.TestCase):
             return 7
         if act.type is vision_setting:                      # --vision: a GPU number is a valid sample
             return "1"
+        if act.dest == "images_card":                       # one card or several
+            return "0,1"
         if act.type is video_tokens:
             return 1024
         if act.type is float or act.type is cost_rate:   # --cost-*: a price per million tokens
@@ -796,6 +798,14 @@ class EveryOption(unittest.TestCase):
         # a path the config file resolves against its own directory: absolute in this platform's own form, so the
         # resolution leaves it as it is
         return str(Path(TMP.name) / "x") if act.dest in ("model", "tokenizer", "image_dir", "lora") else "x"
+
+    def test_images_card(self):
+        for given, want in ((1, "1"), ("0,1", "0,1")):      # a number in the file still works
+            self.assertEqual(str(parse([], {"server": {"images-card": given}})[0].images_card), want)
+        self.assertEqual(parse([])[0].images_card, "0")
+        for bad in ("x", "0,", "0,0", "-1"):
+            with self.assertRaises((SystemExit, ValueError), msg=bad):
+                parse(["--images-card=" + bad])
 
     def test_every_server_option_by_both_paths(self):
         ap = build_parser()

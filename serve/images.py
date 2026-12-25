@@ -2,7 +2,7 @@
 server as a second engine on the same cards.
 
 sd-server (leejet/stable-diffusion.cpp, MIT) is used as it is published: this module starts it on 127.0.0.1 only (behind this
-server, on its port), on one card, without peer access between the cards, and talks to its native job API
+server, on its port), one per card given, without peer access between the cards, and talks to its native job API
 (/sdcpp/v1/img_gen, /sdcpp/v1/jobs/{id}, .../cancel). The cards hold one engine at a time: an image job takes the shown
 model's turn and its fifo, like a chat request, unloads the chat engine and starts sd-server; it keeps the fifo until it ends.
 A chat request that comes next waits for it, then Service.ensure_loaded calls release_gpu (this module's stop) before it
@@ -138,8 +138,8 @@ class ImagesError(ValueError):
 class ImagesConfig:
     server: str | list                          # sd-server's executable (or a whole command: the tests' fake server)
     models: str                                 # its model directory (diffusion_models/, text_encoders/, vae/)
-    card: int = 0                               # the one card it may see
-    port: int = 8099                            # on 127.0.0.1 only
+    card: int | str = 0                         # the card it may see, or several ("0,1"): one sd-server on each
+    port: int = 8099                            # on 127.0.0.1 only; the next cards take the next ports
     cap_gib: int = 40                           # Windows: the hard cap of its working set, from its start
     log: str | None = None                      # its output; next to the engine's log by default
     ffmpeg: str | None = None                   # ffmpeg: a video job's AVI made MP4 for the page; video needs it
@@ -161,7 +161,7 @@ class Job:
     poster: bytes | None = None     # its first frame as a JPEG (GET /api/images/jobs/{id}/poster): the gallery's thumbnail
     video_info: dict | None = None  # its frames, fps and bytes
     error: str | None = None
-    remote: str | None = None       # sd-server's job id
+    parts: list = field(default_factory=list)    # its Parts, once it holds the cards
     cancel: bool = False
     done: threading.Event = field(default_factory=threading.Event)
 
@@ -332,15 +332,111 @@ def openai_params(req: dict) -> dict:
                   **({"negative_prompt": req["negative_prompt"]} if "negative_prompt" in req else {})})
 
 
+class Lane:
+    """One card and its sd-server."""
+
+    def __init__(self, cfg: ImagesConfig, card: int, port: int):
+        self.cfg, self.card, self.port = cfg, card, port
+        self.proc = None
+        self.state = "stopped"                  # stopped, starting, ready
+        self.loaded_kind: str | None = None     # "image" or "video": the kind of the last model it ran (the pill)
+        self.model: str | None = None           # that model's name
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self) -> None:
+        """sd-server on 127.0.0.1, one card, no peer access, its working set capped from its start (Windows)."""
+        # (Lapilli) for V100 cards only, as the engine (src/core/device.cu): sd-server itself would run on any card
+        cap = card_compute_cap(self.card)
+        if cap is not None and cap != "7.0":
+            self.state = "stopped"
+            raise RuntimeError(f"Lapilli is for V100 cards only (compute capability 7.0): card {self.card} reports {cap}")
+        env = dict(os.environ)
+        env.pop("GGML_CUDA_P2P", None)
+        env["CUDA_VISIBLE_DEVICES"] = str(self.card)
+        head = list(self.cfg.server) if isinstance(self.cfg.server, (list, tuple)) else [self.cfg.server]
+        args = head + ["--model-dir", self.cfg.models, "--listen-ip", "127.0.0.1",
+                       "--listen-port", str(self.port), "-W", "1024", "-H", "1024"]
+        log = self.cfg.log or os.path.join(os.path.dirname(os.path.abspath(self.cfg.models)), "sd-server.log")
+        self.state = "starting"
+        self.loaded_kind = self.model = None
+        with open(log, "ab") as out:
+            self.proc = lifeline.popen(args, env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        _cap(self.proc, self.cfg.cap_gib)
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            if not self.alive():
+                self.state = "stopped"
+                raise RuntimeError(f"the image server stopped at start (exit code {self.proc.poll()}, log {log})")
+            code, _ = self.http("GET", "/sdcpp/v1/capabilities", None, timeout=2)
+            if code == 200:
+                self.state = "ready"
+                print(f"[server] image server ready on 127.0.0.1:{self.port} (card {self.card})", flush=True)
+                return
+            time.sleep(0.5)
+        self.stop()
+        raise RuntimeError("the image server did not answer within 60 s")
+
+    def stop(self) -> None:
+        """Stop sd-server (its exact process); the cards are the chat engine's again."""
+        p = self.proc
+        if p is None or p.poll() is not None:
+            self.state = "stopped"
+            return
+        p.terminate()
+        try:
+            p.wait(timeout=30)
+        except Exception:
+            p.kill()
+            p.wait(timeout=10)
+        self.state = "stopped"
+        print("[server] image server stopped: the cards are the chat model's", flush=True)
+
+    def http(self, method: str, path: str, body, timeout: float = 30):
+        url = f"http://127.0.0.1:{self.port}{path}"
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"} if data else {})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+                return r.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read() or b"null")
+            except ValueError:
+                return e.code, None
+        except (OSError, ValueError):
+            return 0, None
+
+
+@dataclass
+class Part:
+    """The images of a job that one card makes: all of them, or its share of a batch."""
+    job: Job
+    first: int                      # the place of its first image in the job
+    count: int
+    lane: Lane | None = None
+    remote: str | None = None       # sd-server's job id
+    state: str = "waiting"          # waiting, then one of STATES_DONE
+    error: str | None = None
+    progress: dict = field(default_factory=dict)
+    preview: str | None = None
+    images: list = field(default_factory=list)
+
+    def passes(self) -> int:
+        """Its images already made."""
+        return self.count if self.state in STATES_DONE else min(self.count, max(0, (self.progress.get("pass") or 1) - 1))
+
+
 class Images:
     """sd-server as this server's second engine, and the jobs it runs."""
 
     def __init__(self, cfg: ImagesConfig, router):
         self.cfg, self.router = cfg, router
         self.lock = threading.Lock()
-        self.proc = None
-        self.server_state = "stopped"           # stopped, starting, ready
-        self.loaded_kind: str | None = None     # "image" or "video": the kind of the last model sd-server ran (the pill)
+        self.lanes = [Lane(cfg, int(c), cfg.port + i) for i, c in enumerate(str(cfg.card).split(","))]
+        self.busy = 0                           # the cards at work in the turn held now
         self.jobs: dict[str, Job] = {}
         self.order: list[str] = []
         self.queue: list[Job] = []
@@ -426,9 +522,9 @@ class Images:
             # without their previews: a stopped or failed job keeps its last one (its own route gives it), forty of them
             # would weigh hundreds of KB here
             jobs = [{k: v for k, v in self.jobs[i].view(with_images=False).items() if k != "preview"} for i in self.order[:JOBS_KEPT]]
-            server = self.server_state if self._alive() else "stopped"
+            server = self._server()
         install = {k: self._plan(k) for k in MODELS if k not in files}
-        return {"configured": True, "server": server, "card": self.cfg.card,
+        return {"configured": True, "server": server, "card": self.lanes[0].card,
                 "install_job": install_job,
                 "models": {k: {"label": v["label"], "description": v["description"], "available": k in files,
                                "install": None if install.get(k) is None else {x: y for x, y in install[k].items() if x != "names"},
@@ -450,9 +546,9 @@ class Images:
         with self.lock:
             run = next((j for j in self.jobs.values() if j.state in ("waiting", "switching", "starting", "generating")), None)
             queued = sum(1 for j in self.jobs.values() if j.state == "queued")
-            server = self.server_state if self._alive() else "stopped"
+            server = self._server()
             # the kind of model the cards hold: "Video model loaded" after a video, in every tab's pill
-            loaded = self.loaded_kind if server == "ready" else None
+            loaded = next((x.loaded_kind for x in self.lanes if x.alive() and x.loaded_kind), None) if server == "ready" else None
             job = None if run is None else {"id": run.id, "state": run.state, "source": run.source, "progress": dict(run.progress),
                                             "model": run.params["model"], "width": run.params["width"],
                                             "height": run.params["height"], "count": run.params["count"],
@@ -496,8 +592,9 @@ class Images:
             if job in self.queue:
                 self.queue.remove(job)
                 self._finish(job, "cancelled", "cancelled before it started")
-        if job.remote and job.state == "generating":
-            self._http("POST", f"/sdcpp/v1/jobs/{job.remote}/cancel", {})
+        for part in list(job.parts):
+            if part.remote and part.state not in STATES_DONE:
+                part.lane.http("POST", f"/sdcpp/v1/jobs/{part.remote}/cancel", {})
         return job
 
     def wait(self, job: Job, timeout: float) -> bool:
@@ -553,21 +650,100 @@ class Images:
                     if getattr(svc, "vision", None) is not None and hasattr(svc.vision, "unload"):
                         svc.vision.unload()
                     print("[server] chat model unloaded: the cards make images", flush=True)
-                if not self._alive():
-                    job.state = "starting"
-                    self._start()
-                self._generate(job)
+                self._share(job, svc)
             finally:
                 svc.fifo.release()
         finally:
             self.router.leave(turn)
 
-    def _generate(self, job: Job) -> None:
+    def _share(self, job: Job, svc) -> None:
+        """The turn is held: the job on its cards, a batch of images shared between them. A card left idle while another
+        works takes the next job in the queue, unless a chat request or a model load waits for the turn."""
+        name = job.params["model"]
+        lanes = sorted(self.lanes, key=lambda x: not (x.alive() and x.model == name))      # first the one that has the model
+        video = MODELS[name].get("kind") == "video"
+        total = 1 if video else job.params["count"]
+        n = min(len(lanes), total)
+        sizes = [total // n + (i < total % n) for i in range(n)]
+        parts = [Part(job, sum(sizes[:i]), size, lane=lanes[i]) for i, size in enumerate(sizes)]
+        with self.lock:
+            job.parts, self.busy = parts, n
+        helpers = [threading.Thread(target=self._lane, args=(lane, parts[i] if i < n else None, svc), name=f"images-{lane.card}", daemon=True)
+                   for i, lane in enumerate(lanes) if i]
+        for t in helpers:
+            t.start()
+        self._lane(lanes[0], parts[0], svc)
+        for t in helpers:
+            t.join()
+
+    def _lane(self, lane: Lane, part: Part | None, svc) -> None:
+        """One card's work while the turn is held; it ends when no card works any more."""
+        while True:
+            if part is None:
+                with self.lock:
+                    while self.busy and (self.closing or not self.queue or svc.fifo.wanted() or self.router.queue):
+                        self.wake.wait(0.5)
+                    if not self.busy:
+                        return
+                    job = self.queue.pop(0)
+                    job.started, job.state = time.time(), "starting"
+                    part = Part(job, 0, job.params["count"], lane=lane)
+                    job.parts = [part]
+                    self.busy += 1
+            try:
+                try:
+                    state, error = self._generate(lane, part)
+                except Exception as e:                  # a job never takes a card's thread down
+                    state, error = "failed", str(e) or type(e).__name__
+                self._part_done(part, state, error)
+            finally:
+                part = None
+                with self.lock:
+                    self.busy -= 1
+                    self.wake.notify_all()
+
+    def _part_done(self, part: Part, state: str, error: str | None) -> None:
+        job = part.job
+        with self.lock:
+            part.state, part.error, part.preview = state, error, None
+            last = all(x.state in STATES_DONE for x in job.parts)
+        if not last:                                    # a failed share ends the others: _generate reads it
+            return self._merge(job)
+        for bad in ("failed", "cancelled"):
+            for x in job.parts:
+                if x.state == bad and not (bad == "cancelled" and any(y.state == "failed" for y in job.parts)):
+                    return self._finish(job, bad, x.error)
+        job.preview = None
+        job.images = [im for x in job.parts for im in x.images]
+        self._finish(job, "completed")
+
+    def _merge(self, job: Job) -> None:
+        """The job's progress and preview: those of the card furthest behind, its "pass" counted over the whole batch."""
+        with self.lock:
+            left = [x for x in job.parts if x.state not in STATES_DONE]
+            if not left:
+                return
+            x = min(left, key=lambda x: (x.passes() - x.count, x.progress.get("completed") or 0))
+            progress = dict(x.progress)
+            if len(job.parts) > 1 and progress:
+                progress["pass"] = min(job.params["count"], sum(y.passes() for y in job.parts) + 1)
+            job.progress, job.preview = progress, x.preview or job.preview
+
+    def _generate(self, lane: Lane, part: Part) -> tuple[str, str | None]:
+        """One card's share of a job, to its end: its state and its error."""
+        job = part.job
+        ended = lambda: job.cancel or any(x.state == "failed" for x in job.parts)
+        if ended():
+            return "cancelled", "cancelled before it started"
+        if not lane.alive():
+            if job.state != "generating":
+                job.state = "starting"
+            lane.start()
         p, files = job.params, self.files()
         model = MODELS[p["model"]]
         video = model.get("kind") == "video"
         slots = {k: v for k, v in files[p["model"]].items() if not k.startswith("@")}
-        body = {"prompt": p["prompt"], "width": p["width"], "height": p["height"], "seed": p["seed"],
+        body = {"prompt": p["prompt"], "width": p["width"], "height": p["height"], "seed": p["seed"] if p["seed"] < 0 else p["seed"] + part.first,
                 "preview": PREVIEW_MODE, "preview_interval": 1, "output_format": "avi" if video else "png",
                 "model": {"recipe": model["recipe"], "models": slots}}
         if video:                                    # one sequence: its frames, the model's frame rate, a start image
@@ -575,9 +751,9 @@ class Images:
             if p.get("refs"):
                 body["init_image"] = p["refs"][0]
         else:
-            body["batch_count"] = p["count"]
+            body["batch_count"] = part.count
         if files[p["model"]].get("@loras"):
-            body["lora"] = self._loras(files[p["model"]]["@loras"])
+            body["lora"] = self._loras(lane, files[p["model"]]["@loras"])
         neg = p.get("negative_prompt") or model.get("negative_default")
         if neg:
             body["negative_prompt"] = neg
@@ -595,31 +771,33 @@ class Images:
             body["sample_params"] = sample
         # (soir) what sd-server reads for this job: after a change of model it reads the other model's files (~17 GB for
         # the Turbo; 3 min 15 s from a hard disk, measured) under its "preparing" stage: shown, measured, as it goes
-        read0, size = _read_bytes(self.proc), self._files_size(files[p["model"]])
-        code, out = self._http("POST", "/sdcpp/v1/vid_gen" if video else "/sdcpp/v1/img_gen", body)
+        read0, size = _read_bytes(lane.proc), self._files_size(files[p["model"]])
+        code, out = lane.http("POST", "/sdcpp/v1/vid_gen" if video else "/sdcpp/v1/img_gen", body)
         if code != 202 or not isinstance(out, dict) or "id" not in out:
-            return self._finish(job, "failed", _remote_error(out) or f"the image server refused the job ({code})")
-        job.remote, job.state = out["id"], "generating"
-        self.loaded_kind = model.get("kind", "image")
+            return "failed", _remote_error(out) or f"the image server refused the job ({code})"
+        part.remote, job.state = out["id"], "generating"
+        lane.loaded_kind, lane.model = model.get("kind", "image"), p["model"]
         cancel_sent = False
         while True:
             time.sleep(0.5)
-            if job.cancel and not cancel_sent:
-                self._http("POST", f"/sdcpp/v1/jobs/{job.remote}/cancel", {})
+            if ended() and not cancel_sent:
+                lane.http("POST", f"/sdcpp/v1/jobs/{part.remote}/cancel", {})
                 cancel_sent = True
-            code, st = self._http("GET", f"/sdcpp/v1/jobs/{job.remote}", None)
+            code, st = lane.http("GET", f"/sdcpp/v1/jobs/{part.remote}", None)
             if code != 200 or not isinstance(st, dict):
-                if not self._alive():
-                    return self._finish(job, "failed", "the image server stopped during the job")
+                if not lane.alive():
+                    return "failed", "the image server stopped during the job"
                 continue
-            job.progress = st.get("progress") or {}
-            if job.progress.get("stage") in (None, "loading", "preparing", "conditioning"):
-                now = _read_bytes(self.proc)
+            progress = st.get("progress") or {}
+            if progress.get("stage") in (None, "loading", "preparing", "conditioning"):
+                now = _read_bytes(lane.proc)
                 if read0 is not None and now is not None and size and now - read0 >= READ_SHOWN:
-                    job.progress = dict(job.progress, read_bytes=min(now - read0, size), files_bytes=size)
+                    progress = dict(progress, read_bytes=min(now - read0, size), files_bytes=size)
             pv = st.get("preview")
             if isinstance(pv, dict) and pv.get("b64_json"):
-                job.preview = pv["b64_json"]
+                part.preview = pv["b64_json"]
+            part.progress = progress
+            self._merge(job)
             status = st.get("status")
             if status == "completed":
                 res = st.get("result") or {}
@@ -629,16 +807,15 @@ class Images:
                         job.video, job.poster = self._mp4(avi)
                     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as e:
                         job.preview = None
-                        return self._finish(job, "failed", f"the video could not be made MP4: {e}")
+                        return "failed", f"the video could not be made MP4: {e}"
                     # with its sound: the AVI's own stream headers say it ("auds", LTX-2.3's PCM track)
                     job.video_info = {"frames": res.get("frame_count"), "fps": res.get("fps") or model["fps"],
                                       "audio": b"auds" in avi[:65536]}
                 else:
-                    job.images = [im.get("b64_json") for im in (res.get("images") or []) if im.get("b64_json")]
-                job.preview = None
-                return self._finish(job, "completed")
+                    part.images = [im.get("b64_json") for im in (res.get("images") or []) if im.get("b64_json")]
+                return "completed", None
             if status in ("failed", "cancelled"):
-                return self._finish(job, status, _remote_error(st) or status)
+                return status, _remote_error(st) or status
 
     def _mp4(self, avi: bytes) -> tuple[bytes, bytes | None]:
         """sd-server's AVI (MJPEG frames, and PCM sound for a model that makes it) as an MP4 every browser plays
@@ -672,9 +849,9 @@ class Images:
                     pass
         return total
 
-    def _loras(self, wanted: list) -> list:
+    def _loras(self, lane: Lane, wanted: list) -> list:
         """sd-server's own ids of these LoRA files (GET /sdapi/v1/loras: paths under its LoRA directory), never guessed."""
-        code, listed = self._http("GET", "/sdapi/v1/loras", None)
+        code, listed = lane.http("GET", "/sdapi/v1/loras", None)
         if code != 200 or not isinstance(listed, list):
             raise RuntimeError("the image server did not list its LoRAs")
         out = []
@@ -687,55 +864,16 @@ class Images:
 
     # ---------------------------------------------------------------------------------------------- the process
     def _alive(self) -> bool:
-        return self.proc is not None and self.proc.poll() is None
+        return any(lane.alive() for lane in self.lanes)
 
-    def _start(self) -> None:
-        """sd-server on 127.0.0.1, one card, no peer access, its working set capped from its start (Windows)."""
-        # (Lapilli) for V100 cards only, as the engine (src/core/device.cu): sd-server itself would run on any card
-        cap = card_compute_cap(self.cfg.card)
-        if cap is not None and cap != "7.0":
-            self.server_state = "stopped"
-            raise RuntimeError(f"Lapilli is for V100 cards only (compute capability 7.0): card {self.cfg.card} reports {cap}")
-        env = dict(os.environ)
-        env.pop("GGML_CUDA_P2P", None)
-        env["CUDA_VISIBLE_DEVICES"] = str(self.cfg.card)
-        head = list(self.cfg.server) if isinstance(self.cfg.server, (list, tuple)) else [self.cfg.server]
-        args = head + ["--model-dir", self.cfg.models, "--listen-ip", "127.0.0.1",
-                       "--listen-port", str(self.cfg.port), "-W", "1024", "-H", "1024"]
-        log = self.cfg.log or os.path.join(os.path.dirname(os.path.abspath(self.cfg.models)), "sd-server.log")
-        self.server_state = "starting"
-        self.loaded_kind = None
-        with open(log, "ab") as out:
-            self.proc = lifeline.popen(args, env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        _cap(self.proc, self.cfg.cap_gib)
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            if not self._alive():
-                self.server_state = "stopped"
-                raise RuntimeError(f"the image server stopped at start (exit code {self.proc.poll()}, log {log})")
-            code, _ = self._http("GET", "/sdcpp/v1/capabilities", None, timeout=2)
-            if code == 200:
-                self.server_state = "ready"
-                print(f"[server] image server ready on 127.0.0.1:{self.cfg.port} (card {self.cfg.card})", flush=True)
-                return
-            time.sleep(0.5)
-        self.stop()
-        raise RuntimeError("the image server did not answer within 60 s")
+    def _server(self) -> str:
+        """The image servers' state as one: ready when a card's is, else starting when one starts."""
+        states = {lane.state for lane in self.lanes if lane.alive()}
+        return next((x for x in ("ready", "starting") if x in states), "stopped")
 
     def stop(self) -> None:
-        """Stop sd-server (its exact process); the cards are the chat engine's again."""
-        p = self.proc
-        if p is None or p.poll() is not None:
-            self.server_state = "stopped"
-            return
-        p.terminate()
-        try:
-            p.wait(timeout=30)
-        except Exception:
-            p.kill()
-            p.wait(timeout=10)
-        self.server_state = "stopped"
-        print("[server] image server stopped: the cards are the chat model's", flush=True)
+        for lane in self.lanes:
+            lane.stop()
 
     def release_gpu(self) -> None:
         """Service.ensure_loaded, before the chat engine loads: free the card (the caller holds the fifo, so no job runs)."""
@@ -750,22 +888,6 @@ class Images:
             self.queue.clear()
             self.wake.notify_all()
         self.stop()
-
-    def _http(self, method: str, path: str, body, timeout: float = 30):
-        url = f"http://127.0.0.1:{self.cfg.port}{path}"
-        data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"} if data else {})
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                raw = r.read()
-                return r.status, (json.loads(raw) if raw else None)
-        except urllib.error.HTTPError as e:
-            try:
-                return e.code, json.loads(e.read() or b"null")
-            except ValueError:
-                return e.code, None
-        except (OSError, ValueError):
-            return 0, None
 
 
 def _remote_error(obj) -> str | None:

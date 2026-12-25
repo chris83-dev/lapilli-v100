@@ -44,6 +44,11 @@ class Turn:
             self._held = False
             self._cv.notify_all()
 
+    def wanted(self) -> bool:
+        """Whether someone waits for the turn at this moment."""
+        with self._cv:
+            return bool(self._line)
+
     def locked(self) -> bool:
         return self._held
 

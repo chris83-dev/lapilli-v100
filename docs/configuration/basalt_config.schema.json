@@ -60,7 +60,7 @@
     "images-server": {"type": ["string", "number"], "description": "sd-server (stable-diffusion.cpp): images beside the chat, on the same cards, one engine at a time; the page's Images tab and POST /v1/images/generations (default: bin/sd-server next to basalt when it is there; off: no images)"},
     "images-models": {"type": ["string", "number"], "description": "the image models directory (diffusion_models/, text_encoders/, vae/) for --images-server; the Images tab's Install puts its models there (default: models/images)"},
     "images-ffmpeg": {"type": ["string", "number"], "description": "ffmpeg: a video job's AVI (sd-server) made MP4 for the page; the video models need it (default: the one Install put in the model folder, else the system's)"},
-    "images-card": {"type": ["string", "number"], "description": "the one card the image server may use (default 0)"},
+    "images-card": {"type": ["string", "number"], "description": "the card the image server may use, or several (0,1): one image server on each, a batch of images shared between them and queued jobs side by side (default 0)"},
     "images-port": {"type": ["string", "number"], "description": "the image server's port, on 127.0.0.1 only (default 8099)"},
     "images-cap-gib": {"type": ["string", "number"], "description": "Windows: the hard cap of the image server's working set, from its start (default 40)"},
     "https": {"type": "boolean", "description": "answer https:// on this same address too, for the microphone of a phone or another PC: browsers give it to a secure page only (default: the switch of the page's Voice card, off at first)"},

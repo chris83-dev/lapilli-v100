@@ -702,8 +702,8 @@ images-models.flag = {value = "DIR", default = ""}
 images-models.help = "the image models directory (diffusion_models/, text_encoders/, vae/) for --images-server; the Images tab's Install puts its models there (default: models/images)"
 images-ffmpeg.flag = {value = "EXE", default = ""}
 images-ffmpeg.help = "ffmpeg: a video job's AVI (sd-server) made MP4 for the page; the video models need it (default: the one Install put in the model folder, else the system's)"
-images-card.flag = {value = "N", type = "int", default = 0}
-images-card.help = "the one card the image server may use (default 0)"
+images-card.flag = {value = "N[,N]", type = "image-cards", default = "0"}
+images-card.help = "the card the image server may use, or several (0,1): one image server on each, a batch of images shared between them and queued jobs side by side (default 0)"
 images-port.flag = {value = "PORT", type = "int", default = 8099}
 images-port.help = "the image server's port, on 127.0.0.1 only (default 8099)"
 images-cap-gib.flag = {value = "GIB", type = "int", default = 40}

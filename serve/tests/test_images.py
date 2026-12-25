@@ -12,6 +12,7 @@ import socket
 import sys
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -134,6 +135,8 @@ class CardComputeCap(unittest.TestCase):
 
 
 class Switch(unittest.TestCase):
+    CARD = 1
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
@@ -151,7 +154,7 @@ class Switch(unittest.TestCase):
         self.router = Router([self.svc])
         # the base interpreter: a venv's python.exe on Windows only LAUNCHES it, as a child (its reads would not be the
         # process's own, as sd-server.exe's are)
-        self.images = Images(ImagesConfig(server=[getattr(sys, "_base_executable", sys.executable), str(FAKE)], models=str(self.models), card=1,
+        self.images = Images(ImagesConfig(server=[getattr(sys, "_base_executable", sys.executable), str(FAKE)], models=str(self.models), card=self.CARD,
                                           port=free_port(), log=str(root / "sd.log"), ffmpeg=FFMPEG), self.router)
         self.svc.release_gpu = self.images.release_gpu
 
@@ -481,6 +484,92 @@ class Switch(unittest.TestCase):
         with self.assertRaisesRegex(ImagesError, "vision projector"):
             self.images.submit(check({"prompt": "a", "refs": [REF]}))
         self.assertFalse(self.images.state()["models"]["turbo"]["edit"])
+
+
+
+class TwoCards(unittest.TestCase):
+    """--images-card 0,1: an sd-server on each card, batches shared, queued jobs side by side."""
+    CARD = "0,1"
+    tearDown, notes, run_job = Switch.tearDown, Switch.notes, Switch.run_job
+
+    def setUp(self):
+        cap = mock.patch.object(images_mod, "card_compute_cap", return_value="7.0")      # whatever this machine's cards are
+        cap.start()
+        self.addCleanup(cap.stop)
+        Switch.setUp(self)
+        for lane in self.images.lanes:                  # the port after a free one may be another test's
+            lane.port = free_port()
+
+    def until(self, what):
+        end = time.monotonic() + 30
+        while not what():
+            self.assertLess(time.monotonic(), end, "still waiting after 30 s")
+            time.sleep(0.01)
+
+    def bodies(self):
+        return [n["img_gen"] for n in self.notes() if "img_gen" in n]
+
+    def test_a_batch_is_shared_between_the_cards(self):
+        job = self.run_job(count=3, seed=10)
+        self.assertEqual((job.state, len(job.images)), ("completed", 3), job.error)
+        self.assertEqual(sorted((b["seed"], b["batch_count"]) for b in self.bodies()), [(10, 2), (12, 1)])
+        starts = [n for n in self.notes() if "argv" in n]
+        self.assertEqual(sorted(n["cuda_visible_devices"] for n in starts), ["0", "1"])
+        self.assertEqual(len({n["argv"][n["argv"].index("--listen-port") + 1] for n in starts}), 2)
+        with self.svc.fifo:
+            self.svc.ensure_loaded()
+        self.assertFalse(any(lane.alive() for lane in self.images.lanes))
+        self.assertTrue(self.engine.alive())
+
+    def test_one_image_uses_one_card_and_the_one_that_has_the_model(self):
+        self.run_job()
+        self.run_job(model="base", count=1)
+        self.assertEqual(sum("argv" in n for n in self.notes()), 1)
+
+    def test_queued_jobs_run_side_by_side(self):
+        jobs = [self.images.submit(check({"prompt": "a fox"})) for _ in range(2)]
+        for j in jobs:
+            self.assertTrue(self.images.wait(j, 60))
+            self.assertEqual(j.state, "completed", j.error)
+        self.assertLess(max(j.started for j in jobs), min(j.finished for j in jobs))
+
+    def test_a_waiting_chat_goes_before_the_next_queued_job(self):
+        first = self.images.submit(check({"prompt": "a fox"}))
+        self.until(lambda: first.parts)
+        got = threading.Event()
+
+        def chat():
+            with self.svc.fifo:
+                got.set()
+        t = threading.Thread(target=chat)
+        t.start()
+        self.until(self.svc.fifo.wanted)
+        second = self.images.submit(check({"prompt": "a fox"}))
+        self.assertTrue(self.images.wait(second, 60))
+        t.join(10)
+        self.assertTrue(got.is_set())
+        self.assertGreaterEqual(second.started, first.finished)
+
+    def test_cancel_stops_both_shares(self):
+        job = self.images.submit(check({"prompt": "a fox", "count": 4}))
+        self.until(lambda: len(job.parts) == 2 and all(x.remote for x in job.parts))
+        self.images.cancel(job.id)
+        self.assertTrue(self.images.wait(job, 30))
+        self.assertEqual(job.state, "cancelled")
+        self.assertGreaterEqual(sum("cancel" in n for n in self.notes()), 2)
+
+    def test_a_card_that_fails_fails_the_batch_and_the_next_job_runs(self):
+        with mock.patch.object(images_mod, "card_compute_cap", side_effect=lambda c: "8.9" if c == 1 else "7.0"):
+            job = self.run_job(count=2)
+        self.assertEqual(job.state, "failed")
+        self.assertIn("card 1 reports 8.9", job.error)
+        self.assertEqual(self.run_job(count=2).state, "completed")
+
+    def test_the_batch_progress_counts_every_image(self):
+        job = images_mod.Job(id="x", params={"count": 4})
+        job.parts = [images_mod.Part(job, 0, 2, progress={"pass": 2, "completed": 3}), images_mod.Part(job, 2, 2, progress={"pass": 1, "completed": 5})]
+        self.images._merge(job)
+        self.assertEqual((job.progress["pass"], job.progress["completed"]), (2, 5))
 
 
 class Routes(Switch):

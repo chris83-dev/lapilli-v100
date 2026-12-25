@@ -36,6 +36,14 @@ MODEL_OPTIONS = frozenset(k for k, e in SERVER_FLAGS.items() if flag_table.facts
 GRAMMAR_DEFAULT = flag_table.facts(SERVER_FLAGS["grammar"])["default"]
 
 
+def image_cards(v: str) -> str:
+    """--images-card: one card's number or several, each once ("0,1")."""
+    cards = v.split(",")
+    if not all(c.isascii() and c.isdigit() for c in cards) or len({int(c) for c in cards}) != len(cards):
+        raise argparse.ArgumentTypeError(f"{v!r}: a card's number, or several different ones (0,1)")
+    return v
+
+
 def engine_flags_of(engine_bin: str) -> set[str] | None:
     """The long flags the engine binary accepts, as it lists them itself (`--list-flags`, which touches no GPU); None when
     it cannot be run. ValueError for a binary that runs but does not list its flags: it predates the option."""
@@ -895,8 +903,8 @@ class LoraSpec(argparse._AppendAction):
 
 
 # the converters a server option's `type` names in the flag table
-CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
-              "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
+CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "image-cards": image_cards,
+              "kv-pool": kv_pool_setting, "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
               "cost": cost_rate, "video-tokens": video_tokens}
 ACTIONS = {"switch": "store_true", "append": "append", "on-off": argparse.BooleanOptionalAction,
            "lora": LoraSpec}                # (Lapilli) --lora and --lora-scaled into one list, in the order given

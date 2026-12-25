@@ -4,6 +4,7 @@ and ends its engine. With several at once it is refused at the start with a sent
 (ONE_MODEL_AT_A_TIME, serve/web/lapilli-langue.js), and nothing ends: the cards are shared in v0.18."""
 from __future__ import annotations
 
+import threading
 import unittest
 
 from serve import images as I
@@ -17,15 +18,17 @@ class ImageJob:
     def image(self, card):
         seen = {}
         im = I.Images.__new__(I.Images)                 # no __init__: no worker thread, no installer
-        im.router, im.proc = self.router, None
+        im.router, im.lock, im.queue, im.busy, im.closing = self.router, threading.Lock(), [], 0, False
+        im.wake, im.on_completed = threading.Condition(im.lock), None
         im.cfg = I.ImagesConfig(server="sd-server", models="models", card=card)
-        im._alive = lambda: True                        # sd-server already up on its card
+        im.lanes = [I.Lane(im.cfg, card, im.cfg.port)]
 
-        def generate(job):
+        def generate(lane, part):
             seen["engines"] = {n: self.engines[n].alive() for n in self.NAMES}
             seen["books"] = self.loaded()
+            return "completed", None
         im._generate = generate
-        job = I.Job(id="1", params={})
+        job = I.Job(id="1", params={"model": next(iter(I.MODELS)), "count": 1})
         im._run(job)
         return job, seen
 

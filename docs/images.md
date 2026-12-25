@@ -155,7 +155,7 @@ bin\basalt.exe serve models\Qwen3.8-27B-QUASAR-NVFP4.basalt --gpu 0 --kv int8 --
 | `--images-server EXE` | `sd-server`: the Images tab and `POST /v1/images/generations` (default: `bin\sd-server.exe` when it is there; `off`: no tab) |
 | `--images-models DIR` | the model folder of step 3 (default: `models\images\`) |
 | `--images-ffmpeg EXE` | `ffmpeg`: the video models need it (default: the one Install put in the model folder, else the system's) |
-| `--images-card N` | the one card `sd-server` may use (default 0) |
+| `--images-card N[,N]` | the card `sd-server` may use (default 0), or several (`0,1`): one `sd-server` on each, on the next ports; a batch of images is shared between them, and queued jobs run side by side |
 | `--images-port PORT` | `sd-server`'s port, on `127.0.0.1` only (default 8099) |
 | `--images-cap-gib GIB` | Windows: a hard cap on `sd-server`'s working set, from its start (default 40) |
 

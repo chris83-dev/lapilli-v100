@@ -180,14 +180,19 @@ bool Engine::round_begin(int running, std::string& e) {
         else if (!pipe_experts_home()) why = 7;
         else {
             basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
+            const int narrow = serial_rows();   // every row count of the ordinary windows; the wide ones are the pipeline's alone
             for (int k = 0; k < 4 && why == 0; ++k) {
                 if (!vs[k]->zero_doorbell()) why = 4;
                 else if (vs[k]->batch_streamed()) why = 5;
                 else
-                    for (int R = 1; R <= ver.max_t() && why == 0; ++R)
+                    for (int R = 1; R <= narrow && why == 0; ++R)
                         if (!vs[k]->batch_rows_held(R)) { why = 6; why_r = R; }
                 if (why != 0) why_v = k;
             }
+            // the wider windows need theirs too: with one gone (evicted for room) the pipeline goes on with the ordinary rows
+            for (int k = 0; k < 4 && why == 0 && pipe_wide_; ++k)
+                for (int R = narrow + 1; R <= ver.max_t() && pipe_wide_; ++R)
+                    if (!vs[k]->batch_rows_held(R)) pipe_drop_wide("a wide window's graphs were evicted");
         }
         pipe_ok_ = why == 0;
         if (pipe_batch_on && !o.diag_batch_check && why != pipe_why_) {   // once per change

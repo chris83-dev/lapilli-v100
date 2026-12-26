@@ -300,6 +300,10 @@ public:
     /// Marks whether another microbatch's card-1 stage 1 is concurrently in flight, so card-0 drafting skips
     /// card-1 work that stage 1 owns.
     virtual void set_split_pipeline_overlap(bool) {}
+    /// The rows one microbatch of the split pipeline may take when its verifiers hold wider windows than an ordinary round
+    /// packs (batch_rows): a pipelined round then holds up to twice this, split between its two microbatches. 0: the
+    /// pipeline takes batch_rows(), as does every round that does not pipeline.
+    virtual int split_pipeline_rows() const { return 0; }
     /// Before each batch round, with the `running` slots about to run (this one among them, the first): the model's upkeep
     /// between rounds (an expert tier that follows what the slots route); a failure ends the round.
     virtual Result round_begin(int running) {

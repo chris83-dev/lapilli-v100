@@ -24,6 +24,10 @@ void chain_b_off(Context& context, int dev) {
     auto& o = *context.o;
     *context.pipe_batch_want = false;
     o.vram_reserve_mib -= *context.kPairMib0;
+    if (o.serial_window_rows > 0) {   // the windows widened for the pipeline go back to the ordinary rows
+        o.window_rows = o.serial_window_rows;
+        o.serial_window_rows = 0;
+    }
     basalt::log::info("basalt generate", "pipe batch: off: experts would leave VRAM (CUDA%d)", dev);
 }
 
@@ -182,15 +186,27 @@ int cache_size(Context& context) {
         const LateBytes bare = late_bytes(la, 0, 0, false);   // all but the windows and their graphs
         const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
-        const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
-                                          (int64_t) expert_total_bytes, window_b);
+        int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
+                                    (int64_t) expert_total_bytes, window_b);
+        // the layer split's pipeline runs two microbatches, each in a window of up to kPipeWindowRows rows: both chains'
+        // verifiers and the slots' buffers take that width, and the ordinary rounds keep the rows above
+        int64_t pipe_wide_b = 0;   // chain B's growth past the pair reserve when the pipeline's windows are widened
+        const int pipe_rows = *context.pipe_batch_want ? pipe_window_rows(o.batch, o.spec) : 0;
+        const int serial_rows = rows;
+        if (pipe_rows > serial_rows) {
+            o.serial_window_rows = serial_rows;
+            rows = pipe_rows;
+            // chain A's windows are in late_bytes below, as for any rows; chain B's own verifier and slot buffers come out of the
+            // pair reserve (kPairMib0) at the ordinary rows, and only their growth is counted here
+            pipe_wide_b = window_b(rows) - window_b(serial_rows);
+        }
         o.window_rows = rows;
         context.window_arena_planned =
             o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows) : 0;
         // the start's graphs of the batch windows' bucketed row counts: what is left beside every expert, never a slot of
         // the expert cache
-        o.window_graph_bytes =
-            (int64_t) batch_graph_budget(rows, (int64_t) free_b - fixed - window_b(rows) - (int64_t) expert_total_bytes, batch_windows);
+        o.window_graph_bytes = (int64_t) batch_graph_budget(
+            serial_rows, (int64_t) free_b - fixed - window_b(rows) - pipe_wide_b - (int64_t) expert_total_bytes, batch_windows);
         LateBytes lb = late_bytes(la, rows, (uint64_t) o.window_graph_bytes, false);
         int64_t first_b = (int64_t) lb.first;
         int64_t graphs_b = 0;    // (Lapilli) of first_b, the room a V100 keeps beside its reserve for the batch windows' graphs
@@ -198,19 +214,22 @@ int cache_size(Context& context) {
         // shrink, so the room is left now for what the slots' first use allocates: the graphs of the row counts the start
         // did not capture, and the other slots' drafter rings
         if (o.serve && kv_floor <= 0) {
-            first_b += (int64_t) batch_first_bytes(slot_windows, rows, (uint64_t) o.window_graph_bytes, o.batch,
+            first_b += (int64_t) batch_first_bytes(slot_windows, serial_rows, (uint64_t) o.window_graph_bytes, o.batch,
                                                    batch_windows && *context.df_on ? context.dflash2->ring_set_bytes() : 0,
                                                    basalt::core::vmm::granularity());
             // (Lapilli) a V100 plans each count's graphs at the verifier's own budget (batch_first_bytes): that room stays beside
             // the reserve (`graphs_b`, out of `inside` below)
             if (basalt::volta::card() && o.batch >= 2 && slot_windows) {
-                const int64_t reserve = basalt::core::Verifier::batch_graph_count(rows) * (int64_t) basalt::core::Verifier::kBatchGraphBytes;
+                const int64_t reserve = basalt::core::Verifier::batch_graph_count(serial_rows) * (int64_t) basalt::core::Verifier::kBatchGraphBytes;
                 if (reserve > o.window_graph_bytes) graphs_b = reserve - o.window_graph_bytes;
             }
         }
-        if (rows < want)
-            basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want);
-        const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) lb.held() + gs_b + first_b;
+        if (serial_rows < want)
+            basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", serial_rows, want);
+        if (pipe_rows > serial_rows)
+            basalt::log::info("basalt generate", "pipe batch: windows of %d rows for the two microbatches (+%lld MiB for both chains)",
+                              pipe_rows, (long long) ((2 * pipe_wide_b) >> 20));
+        const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) lb.held() + gs_b + pipe_wide_b + first_b;
         // page-locked host memory takes device memory for its mapping (pin_mapping_bytes), for what a server locks after
         // this (pin_plan.hpp): the RAM copy of the experts and the checkpoint pool
         if (o.serve) {
@@ -268,7 +287,7 @@ int cache_size(Context& context) {
         }
         // the log's figures: the draft head on its own, what the rest of the start loads, what the first requests add
         o.first_request_bytes = first_b;
-        int64_t late_b = (int64_t) (lb.held() - lb.draft_bind) + gs_b + first_b;
+        int64_t late_b = (int64_t) (lb.held() - lb.draft_bind) + gs_b + pipe_wide_b + first_b;
         // (Lapilli) on a V100 the reserve is what its help says, the room the graphs and the kernels' scratch load into, as it was up to
         // v0.15: the runtime's own memory and the first requests' come out of it, down to the floor the driver needs, and only the
         // buffers with a shape (the windows' arena, the checkpoint's spare) are counted beside it.  Counted whole beside it,
@@ -284,6 +303,11 @@ int cache_size(Context& context) {
         if (multi_gpu && *context.pipe_batch_want && slots < (int64_t) (*context.split_at)[0] * g.n_expert) {
             chain_b_off(context, 0);
             reserve -= (int64_t) *context.kPairMib0 << 20;
+            if (o.serial_window_rows == 0 && pipe_wide_b > 0) {   // chain_b_off put the windows back to the ordinary rows
+                reserve -= 2 * pipe_wide_b;   // both chains' growth
+                context.window_arena_planned =
+                    o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, o.window_rows) : 0;
+            }
             // A smaller physical reserve need not buy any more room in the runtime budget.
             const size_t reduced = (size_t) o.vram_reserve_mib << 20;
             if (basalt::core::gpu_mem_info_after_reserve(reduced, &avail_b, &total_b) != cudaSuccess)

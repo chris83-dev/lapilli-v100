@@ -86,10 +86,11 @@ std::pair<int, int> Session::routed_experts() const {
     return e_.g.dense() ? std::pair<int, int>{0, 0} : std::pair<int, int>{(int) e_.g.n_expert, (int) e_.g.n_expert_used};
 }
 
-// a round packs a window whose experts the host plans to at most kVerifyHostMaxT rows
+// a round packs a window whose experts the host plans to at most kVerifyHostMaxT rows; the pipeline's wider windows
+// (split_pipeline_rows) are for its two microbatches alone
 int Session::batch_rows() const {
     if (e_.solo() || e_.turns) return 0;
-    return std::min(e_.ver.zero_doorbell() ? basalt::kernels::kVerifyMaxT : basalt::kernels::kVerifyHostMaxT, e_.ver.max_t());
+    return std::min(e_.ver.zero_doorbell() ? basalt::kernels::kVerifyMaxT : basalt::kernels::kVerifyHostMaxT, e_.serial_rows());
 }
 // a window holds up to the verifier's rows in either mode: experts leaving VRAM between a window's packing and its run turn
 // it into a host-planned one, whose tables hold as many rows (expert_dispatch.cpp's kMaxWindowRows)

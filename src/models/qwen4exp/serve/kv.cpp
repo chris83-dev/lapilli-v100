@@ -335,7 +335,7 @@ bool Engine::pipe_give_back(std::string& e) {
     stages[0]->ver_b.give_back();
     cudaDeviceSynchronize();
     const double after0 = free_mib(home_dev()), after1 = free_mib(dev1);
-    pipe_batch_on = stage_alt_ = pipe_ok_ = false;
+    pipe_batch_on = stage_alt_ = pipe_ok_ = pipe_wide_ = false;
     chains_[1] = Chain{};
     const int released_reserve = pipe_reserve_held_ ? kPipeReserveMib : 0;
     release_pipe_reserve();

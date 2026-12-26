@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "window_rows.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -35,6 +36,8 @@ int layer_plan(Context& context) {
         (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib : 0;
     // Initial free-VRAM estimate per card used only to choose the layer-split cut before weights and sessions exist.
     // Once sessions and heads are allocated, cache_fill prices each stage's post-cache buffers from their exact shapes.
+    // the pipeline's two microbatches take windows wider than the ordinary rows (cache_size): the cut counts their growth
+    const int64_t pipe_wide_mib = pipe_batch_want ? pipe_wide_cut_mib(o.batch, o.spec) : 0;
     auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
         const basalt::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
@@ -42,7 +45,7 @@ int layer_plan(Context& context) {
             basalt::log::warn("basalt generate", "layer split: CUDA%d free memory: %s", dev < 0 ? 0 : dev,
                          cudaGetErrorString(e));
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? engine_local::kSplitWindowMib + (pipe_batch_want ? engine_local::kSplitPairLaterMib : 0) : 0) +
-                                 extra_mib) << 20;
+                                 pipe_wide_mib + extra_mib) << 20;
         return std::max<int64_t>((int64_t) fb - reserve, 0);
     };
     if (multi_gpu || *context.split_same) {

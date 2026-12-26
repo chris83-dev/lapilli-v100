@@ -69,6 +69,7 @@ public:
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return true; }
     bool split_pipeline_overlap_check() const override;
+    int split_pipeline_rows() const override { return e_.pipe_wide_ ? e_.ver.max_t() : 0; }
 
     // the cells and the running state
     basalt::model::Result kv_back(int64_t positions) override;

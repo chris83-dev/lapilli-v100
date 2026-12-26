@@ -194,6 +194,28 @@ Verifier::~Verifier() {
         if (h) cudaFreeHost(h);
 }
 
+void Verifier::clear_batch_graphs_above(int rows) {
+    const OnDevice on_device(device_);
+    if (cs_) cudaStreamSynchronize(cs_);
+    if (cm_) cudaStreamSynchronize(cm_);
+    for (auto it = exec_bm_.begin(); it != exec_bm_.end();) {
+        if ((int) ((it->first >> 32) & 0x7fffffffu) <= rows) { ++it; continue; }
+        if (it->second) cudaGraphExecDestroy(it->second);
+        it = exec_bm_.erase(it);
+    }
+    for (auto* graphs : {&commit_bm_, &commit_gm_}) {
+        for (auto it = graphs->begin(); it != graphs->end();) {
+            if (it->first <= rows) { ++it; continue; }
+            if (it->second) cudaGraphExecDestroy(it->second);
+            it = graphs->erase(it);
+        }
+    }
+    for (auto it = bm_used_.begin(); it != bm_used_.end();) {
+        if (it->first > rows) it = bm_used_.erase(it);
+        else ++it;
+    }
+}
+
 void Verifier::give_back() {
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);

@@ -7,6 +7,7 @@
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "context.hpp"
 #include "split_budget.hpp"
+#include "window_rows.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
 #include <cstdio>
@@ -434,8 +435,9 @@ int sessions(Context& context) {
                 const int res_mib = (n_slots <= 1 && !o.vram_reserve_given)
                     ? std::min(o.vram_reserve_mib, kSmallReserveMib) : o.vram_reserve_mib;
                 const uint64_t reserve_b = (uint64_t) std::max(res_mib, 0) << 20;
-                const int want = basalt::kernels::verify_window_rows(n_slots, o.spec);
-                const int rows = std::min(want, std::max({o.spec, std::min(n_slots, basalt::kernels::kVerifyHostMaxT), 2}));
+                // (the pipeline's two microbatches take wider windows, as cache_size decides them)
+                const int rows = std::max(floor_window_rows(n_slots, o.spec),
+                                          *context.pipe_batch_want ? pipe_window_rows(n_slots, o.spec) : 0);
                 StagePostCache spc;
                 if (o.serve) {
                     spc.verify_arena = stage_vocab > 0 ? basalt::core::Verifier::arena_bytes(

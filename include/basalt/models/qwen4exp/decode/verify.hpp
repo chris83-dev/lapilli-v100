@@ -155,6 +155,8 @@ public:
     /// Frees the window's device graphs and arenas, so the card's room is back. The window cannot run again after it.
     /// Each card's memory is freed on that card.
     void give_back();
+    /// Drops the batch windows' graphs of more than `rows` rows (and their commits'), while no window is in flight.
+    void clear_batch_graphs_above(int rows);
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     /// Before init: the window's main stream outranks other streams' kernels (a prompt read running beside the windows).

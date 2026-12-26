@@ -67,6 +67,23 @@ int main() {
     check(auto_window_rows(4, 8, 8, true, false, 1024 * MiB, 18 * GiB, wb_full) == 16,
           "partial-resident steps down to highest affordable row count");
 
+    // The layer split's pipeline: two microbatches of half the slots' windows, up to 16 rows each
+    using basalt::models::qwen4exp::generate::floor_window_rows;
+    using basalt::models::qwen4exp::generate::pipe_window_rows;
+    check(pipe_window_rows(8, 8) == 16 && pipe_window_rows(5, 8) == 16 && pipe_window_rows(3, 8) == 16,
+          "the pipeline's microbatches take 16 rows from 3 slots up");
+    check(pipe_window_rows(2, 8) == 8 && pipe_window_rows(2, 8) <= floor_window_rows(2, 8),
+          "two slots: a microbatch is one slot's window, no wider than the ordinary rows");
+    check(pipe_window_rows(1, 8) == 0 && pipe_window_rows(0, 8) == 0 && pipe_window_rows(8, 1) == 0 && pipe_window_rows(8, 0) == 0,
+          "no widening without a second slot or without drafts");
+    check(pipe_window_rows(64, 8) == 16, "a microbatch's rows stay at 16 for many slots");
+    check(floor_window_rows(8, 8) == 8 && floor_window_rows(4, 8) == 8 && floor_window_rows(1, 8) == 8 &&
+              floor_window_rows(64, 8) == 64 && floor_window_rows(3, 4) == 4,
+          "the floor is what auto_window_rows keeps when experts cannot all stay beside wider windows");
+    check(auto_window_rows(8, 8, 8, true, true, 11 * GiB, 18 * GiB, wb) == floor_window_rows(8, 8) &&
+              pipe_window_rows(8, 8) > floor_window_rows(8, 8),
+          "a layer split's ordinary rows stay at the floor and the pipeline's are wider");
+
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

@@ -15,6 +15,9 @@ struct Options : CommonOptions {
     /// windows (kernels::verify_window_rows) when that leaves every expert resident, else the most rows that do; 0
     /// before the decision.
     int window_rows = 0;
+    /// The rows of an ordinary batch round when window_rows holds wider windows for the layer split's pipeline of two
+    /// microbatches (cache_size, window_rows.hpp pipe_window_rows); 0: the ordinary rounds take window_rows.
+    int serial_window_rows = 0;
     /// The VRAM the start's batch-window graphs may take (Engine::warm_batch_graphs), decided with window_rows from what
     /// is left once every expert and the slots' context are placed; 0: none captured at the start.
     int64_t window_graph_bytes = 0;
@@ -154,6 +157,11 @@ struct Options : CommonOptions {
 /// The verifier's window rows (Options::window_rows once decided).
 inline int window_rows(const Options& o) {
     return o.window_rows > 0 ? o.window_rows : basalt::kernels::verify_window_rows(o.batch, o.spec);
+}
+
+/// The rows an ordinary batch round packs: window_rows, or the narrower figure its verifiers' wider windows leave to it.
+inline int serial_window_rows(const Options& o) {
+    return o.serial_window_rows > 0 ? o.serial_window_rows : window_rows(o);
 }
 
 }  // namespace basalt::models::qwen4exp

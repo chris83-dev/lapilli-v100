@@ -23,6 +23,7 @@ struct StagePostCache {
     uint64_t verify_arena = 0;      ///< Verifier::arena_bytes for this stage (with head on the last stage)
     int verify_copies = 1;          ///< 2 on the first later stage when chain B runs (ver + ver_b), else 1
     uint64_t slots_arena = 0;       ///< Verifier::slots_arena_bytes when batch windows are active
+    uint64_t pipe_wide = 0;         ///< chain B's slot buffers' growth when the pipeline's windows are wider than the ordinary rows
     uint64_t start_runtime = 0;     ///< CUDA runtime overhead (streams, events, kernel modules, rounding)
     uint64_t prompt_late = 0;       ///< prompt-path MMQ scratch and streams allocated on first use
     uint64_t prompt_own = 0;        ///< own prompt buffers when the stage cannot borrow from its cache
@@ -35,7 +36,7 @@ struct StagePostCache {
 
 inline uint64_t stage_post_cache_bytes(const StagePostCache& f) {
     const uint64_t copies = (uint64_t) std::max(f.verify_copies, 0);
-    return f.verify_arena * copies + f.slots_arena + f.start_runtime + f.prompt_late +
+    return f.verify_arena * copies + f.slots_arena + f.pipe_wide + f.start_runtime + f.prompt_late +
            f.prompt_own + f.residency_table + f.head_hist + f.wide_sampler +
            f.batch_graphs + f.pin_map;
 }

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <string>
@@ -517,6 +518,39 @@ int run_batch_plan_test() {
         const std::vector<std::vector<double>> half = {{0.8, 0.7, 0.35, 0.2}, {0.8, 0.7, 0.35, 0.2}};
         check(batch_confident_shares(half, 4, 8, 4) == Rows({3, 3}),
               "batch_confident_shares: active_slots preserves full-round theta (0.50 vs 0.25)");
+
+        // the wide pipeline: a round of twice a window's rows, split between its two microbatches
+        using basalt::program::serve::split_pipeline_row_budget;
+        using basalt::program::serve::split_pipeline_wide_eligible;
+        check(split_pipeline_wide_eligible(32, 32, 16) && !split_pipeline_wide_eligible(32, 33, 16) &&
+              !split_pipeline_wide_eligible(32, 32, 17) && !split_pipeline_wide_eligible(0, 8, 4),
+              "wide pipeline: more slots than rows, or a microbatch of more than half, is not eligible");
+        check(split_pipeline_wide_eligible(24, 24, 12) && !split_pipeline_wide_eligible(24, 25, 12) &&
+              !split_pipeline_wide_eligible(24, 24, 13),
+              "wide pipeline: narrower windows limit the same way at their own rows");
+        check(split_pipeline_row_budget(32, 2, 5) == 13 && split_pipeline_row_budget(32, 3, 5) == 16 &&
+              split_pipeline_row_budget(32, 2, 5, false) == 2 && split_pipeline_row_budget(32, 3, 5, false) == 3,
+              "wide pipeline, five slots: drafts take a share by slots, none leaves each its anchor");
+        check(split_pipeline_row_budget(32, 4, 8) == 16 && split_pipeline_row_budget(32, 1, 8) == 4 &&
+              split_pipeline_row_budget(32, 4, 8, false) == 4 && split_pipeline_row_budget(32, 1, 8, false) == 1,
+              "wide pipeline, eight slots: even and uneven microbatches");
+        check(split_pipeline_row_budget(32, 16, 32) == 16 && split_pipeline_row_budget(32, 1, 32) == 1,
+              "wide pipeline: 32 slots keep one row each, and a microbatch's rows are its slots'");
+        bool budgets = true;
+        for (int active = 2; active <= 32; ++active)
+            for (int local = 1; local <= active / 2 + active % 2; ++local) {
+                const int own = split_pipeline_row_budget(32, local, active), other = split_pipeline_row_budget(32, active - local, active);
+                budgets = budgets && own >= local && own <= 16 && own + other <= 32;
+            }
+        check(budgets, "wide pipeline: a microbatch holds a row for every slot and at most half the round's");
+        // the slots halved by number (what a round primes with): two microbatches of balanced, in-order slots
+        for (const int n : {2, 3, 5, 8, 16}) {
+            const Groups g = split_pipeline_groups(Rows((size_t) n, 1), 16);
+            check(g.size() == 2 && sound(Rows((size_t) n, 1), g, 16) &&
+                      std::abs((int) g[0].size() - (int) g[1].size()) <= 1 &&
+                      split_pipeline_wide_eligible(32, n, (n + 1) / 2),
+                  "wide pipeline: the slots split into two balanced microbatches");
+        }
     }
 
     {   // GroupPolicy: the groups a round takes follow what the rounds measured

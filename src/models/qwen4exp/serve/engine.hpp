@@ -306,6 +306,9 @@ private:
     int n_stages{};
     bool pipe_batch_on{};   ///< chain B for batch windows: ver_b and stages[0]->ver_b, no pair (the batch excludes the solo pipe)
     bool pipe_reserve_held_{};   ///< true while o.vram_reserve_mib still holds the startup kPipeReserveMib bump
+    /// The pipeline's microbatches take windows of ver.max_t() rows, wider than an ordinary round's serial_rows() (Options::
+    /// serial_window_rows): every row count of them has its graphs on the four verifiers. Off for good once one fails to.
+    bool pipe_wide_{};
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
     std::vector<basalt::core::SessionState> rviews{};
@@ -602,6 +605,10 @@ private:
     /// The batch's second chain gives its device memory and its reserve back, so the elastic KV takes it (one-way: the
     /// pipeline stays off until a restart). False, changing nothing, when there is no chain B to give or the KV cannot drain.
     bool pipe_give_back(std::string& e);
+    /// The rows of an ordinary batch round: the verifiers' windows less what the pipeline's wider ones add (pipe_wide_).
+    int serial_rows() const { return std::min(ver.max_t(), basalt::models::qwen4exp::serial_window_rows(o)); }
+    /// The pipeline goes back to windows of serial_rows(): the wide graphs of the four verifiers are dropped. `why`: what failed.
+    void pipe_drop_wide(const std::string& why);
     /// The device the batch windows of a card with host-planned experts take at the start (see warm_host_planned_graphs).
     static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;
     void warm_host_planned_graphs();

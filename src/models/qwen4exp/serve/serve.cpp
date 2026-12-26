@@ -121,29 +121,45 @@ void Engine::warm_pipe_graphs() {
         cudaDeviceSynchronize();
         const double a0 = free_mib(0), b0 = free_mib(dev1);
         const int top = std::min(a_zero ? ver.max_t() : S + 1, ver_b.max_t());
-        int n = 0;
+        const int narrow = serial_rows();
+        // each of the pipe's four verifiers (chain A's two halves and chain B's) takes its row count on its own card
+        basalt::core::Verifier* const vs[4] = {&ver, &stage_ver(1), &ver_b, &stage_verb(1)};
+        const int devs[4] = {0, dev1, 0, dev1};
+        const auto taken = [&](int k) { return k != 0 || a_zero; };   // (chain A's card-0 half: only with the zero-doorbell windows)
         std::string err_b;
+        // the row count R on every verifier that lacks it; false (err_b says why) when one does not capture
+        const auto capture_rows = [&](int R, bool only_missing) {
+            for (int k = 0; k < 4; ++k) {
+                if (!taken(k) || (only_missing && vs[k]->batch_rows_held(R))) continue;
+                const basalt::core::OnDevice on(devs[k]);
+                if (!vs[k]->capture_batch_rows(R, err_b)) return false;
+            }
+            return true;
+        };
+        int n = 0;
         for (int R = 1; R <= top; ++R) {
             if (a_zero && R != basalt::core::Verifier::batch_graph_bucket(R, ver.max_t())) continue;
-            if (free_mib(0) < 256 || free_mib(dev1) < 256) {
-                basalt::log::warn("basalt serve", "pipe batch: stopped warming at %d rows, under 256 MiB free", R);
-                break;
-            }
             bool ok = true;
-            if (a_zero) {   // chain A's card-0 graphs too: the start's loop stops at window_graph_bytes, this one does not
-                const basalt::core::OnDevice on(0);
-                ok = ver.capture_batch_rows(R, err_b);
-            }
-            for (int k = 0; k < 2 && ok; ++k) {
-                const basalt::core::OnDevice on(k == 0 ? 0 : dev1);
-                ok = stage_verb(k).capture_batch_rows(R, err_b);
-            }
-            if (ok) {   // chain A's tail too (the start warms only chain A's card-0 half): no window captures on a worker thread
-                const basalt::core::OnDevice on(dev1);
-                ok = stage_ver(1).capture_batch_rows(R, err_b);
+            if (free_mib(0) < 256 || free_mib(dev1) < 256) {
+                err_b = "under 256 MiB free";
+                ok = false;
+            } else {
+                ok = capture_rows(R, false);
             }
             if (!ok) {
-                basalt::log::warn("basalt serve", "pipe batch: a %d-row graph of the pipe's chains did not capture (%s)", R, err_b.c_str());
+                if (pipe_wide_ && R > narrow) {   // the wide windows are the pipeline's extra: the ordinary rows' graphs stay
+                    pipe_drop_wide("the " + std::to_string(R) + "-row graph did not capture: " + err_b);
+                    // (the failed capture may have made room by giving an ordinary row count's graphs up: they come back)
+                    for (int r = 1; r <= narrow; ++r)
+                        if (!capture_rows(r, true)) {
+                            basalt::log::warn("basalt serve", "pipe batch: a %d-row graph of the pipe's chains did not capture (%s)", r, err_b.c_str());
+                            break;
+                        }
+                } else if (err_b == "under 256 MiB free") {
+                    basalt::log::warn("basalt serve", "pipe batch: stopped warming at %d rows, under 256 MiB free", R);
+                } else {
+                    basalt::log::warn("basalt serve", "pipe batch: a %d-row graph of the pipe's chains did not capture (%s)", R, err_b.c_str());
+                }
                 break;
             }
             ++n;
@@ -152,14 +168,14 @@ void Engine::warm_pipe_graphs() {
         const double a1 = free_mib(0), b1 = free_mib(dev1);
         basalt::log::info("basalt serve", "pipe batch: chain B warmed %d row counts, %.0f MiB cuda0, %.0f MiB cuda1", n,
                           std::max(0.0, a0 - a1), std::max(0.0, b0 - b1));
-        // the gate's own test (batch.cpp:158-166): the four verifiers hold every row count up to ver.max_t()
-        basalt::core::Verifier* const vs[4] = {&ver, &stage_ver(1), &ver_b, &stage_verb(1)};
+        // the gate's own test (batch.cpp round_begin): the four verifiers hold every row count of the pipeline's windows
+        const int held_top = pipe_wide_ ? ver.max_t() : narrow;
         int lack_v = -1, lack_r = 0;
         for (int k = 0; k < 4 && lack_v < 0; ++k)
-            for (int R = 1; R <= ver.max_t() && lack_v < 0; ++R)
+            for (int R = 1; R <= held_top && lack_v < 0; ++R)
                 if (!vs[k]->batch_rows_held(R)) { lack_v = k; lack_r = R; }
         if (lack_v < 0)
-            basalt::log::info("basalt serve", "pipe batch: every row count up to %d is captured", ver.max_t());
+            basalt::log::info("basalt serve", "pipe batch: every row count up to %d is captured", held_top);
         else
             basalt::log::warn("basalt serve", "pipe batch: verifier %d of A0 A1 B0 B1 lacks its %d-row graphs: the pipeline "
                               "waits for a window to capture them", lack_v, lack_r);
@@ -170,6 +186,15 @@ void Engine::warm_pipe_graphs() {
                               kPipeReserveMib, o.vram_reserve_mib);
         }
     }
+}
+
+void Engine::pipe_drop_wide(const std::string& why) {
+    if (!pipe_wide_) return;
+    pipe_wide_ = false;
+    const int narrow = serial_rows();
+    basalt::core::Verifier* const vs[4] = {&ver, &stage_ver(1), &ver_b, &stage_verb(1)};
+    for (basalt::core::Verifier* v : vs) v->clear_batch_graphs_above(narrow);
+    basalt::log::warn("basalt batch", "pipe batch: the wide windows are off (%s); the pipeline keeps windows of %d rows", why.c_str(), narrow);
 }
 
 void Engine::warm_batch_graphs() {

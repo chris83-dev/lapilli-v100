@@ -147,6 +147,20 @@ inline int pipeline_share_slots(int job_slots, int total_slots, bool full_draft)
     return full_draft ? job_slots : total_slots;
 }
 
+/// Whether a pipelined round of `total_rows` rows (twice the rows of a microbatch's window: ModelSession::split_pipeline_rows)
+/// can hold every one of `active_slots` slots, a microbatch of `local_slots` slots filling at most its own half.
+inline bool split_pipeline_wide_eligible(int total_rows, int active_slots, int local_slots) {
+    return total_rows > 0 && active_slots <= total_rows && local_slots <= total_rows / 2;
+}
+
+/// The rows a microbatch of `local_slots` slots of the `active_slots` takes of a pipelined round's `total_rows`: its share by
+/// slots, at most half of them, and at least a row for each slot. Without drafts (`spec` false) every slot takes just its
+/// anchor row.
+inline int split_pipeline_row_budget(int total_rows, int local_slots, int active_slots, bool spec = true) {
+    if (!spec) return local_slots;
+    return std::max(local_slots, std::min(total_rows / 2, (total_rows * local_slots + active_slots - 1) / std::max(1, active_slots)));
+}
+
 /// The windows of `rows` packed into groups of at most `cap` rows and at most `max_segs` segments, first fit in slot
 /// order: each group starts at the first window not yet taken and takes every later one that still fits. Any window
 /// larger than `cap` runs alone in its own group rather than being dropped.

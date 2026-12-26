@@ -244,7 +244,8 @@ bool Runtime::batch_round() {
         return s.measured_rounds() && s.routed_experts().first > 0;
     };
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
-                                  std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident, int share_slots) {
+                                  std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident, int share_slots,
+                                  int fair_slots = 0) {
         constexpr int kShortSpecCap = 16;
         constexpr int kLongSpecCap = 96;
         const int n_local = (int) slots_in.size();
@@ -277,7 +278,10 @@ bool Runtime::batch_round() {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
-            const std::vector<int> share = batch_fair_shares(rows, std::max(n_local, cap * n_local / std::max(1, total_act)));
+            // the rows `cap` holds, shared over the slots that run in them (`fair_slots`: the wide pipeline's job runs `cap` rows
+            // of its own, where a round's jobs share the round's)
+            const std::vector<int> share =
+                batch_fair_shares(rows, std::max(n_local, cap * n_local / std::max(1, fair_slots > 0 ? fair_slots : total_act)));
             for (int i = 0; i < n_local; ++i)
                 if (share[(size_t) i] < rows[(size_t) i]) {
                     slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
@@ -442,10 +446,16 @@ bool Runtime::batch_round() {
             int spec_cap = 0, per_slot_cap = 0;
             bool confident = false;
             const bool full = slot_session(avail[0]).full_draft_windows(total_act);
-            const int micro_cap = pipeline_job_cap(cap, (int) avail.size(), total_act, full);
-            const int share = pipeline_share_slots((int) avail.size(), total_act, full);
-            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share);
-            const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
+            // verifiers with windows wider than a round packs give the pipeline's microbatches those rows: each job's own
+            // slots share a job's `pipe_rows` (the round holds twice as many), where the jobs of the ordinary pipeline
+            // share a round's
+            const int pipe_rows = slot_session(avail[0]).split_pipeline_rows();
+            const bool wide = pipe_rows > 0 && split_pipeline_wide_eligible(2 * pipe_rows, total_act, (int) avail.size());
+            const int micro_cap = wide ? split_pipeline_row_budget(2 * pipe_rows, (int) avail.size(), total_act)
+                                       : pipeline_job_cap(cap, (int) avail.size(), total_act, full);
+            const int share = wide ? (int) avail.size() : pipeline_share_slots((int) avail.size(), total_act, full);
+            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share, wide ? share : 0);
+            const std::vector<std::vector<size_t>> groups = batch_groups(rows, wide ? pipe_rows : cap);
             if (groups.size() == 1) {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
                 next_job->share = share;
@@ -586,37 +596,66 @@ bool Runtime::batch_round() {
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act);
-
-    // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
-    if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {
-        const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap);
-        if (pgroups.size() == 2) {
-            if (!split_pipe_) split_pipe_.reset(new SplitPipe());
-            auto job_a = make_job(act, wins, pgroups[0], spec_cap, per_slot_cap, n_act, confident);
-            auto job_b = make_job(act, wins, pgroups[1], spec_cap, per_slot_cap, n_act, confident);
-            stats_lookups_begin();
-            if (const basalt::model::Result r0 =
-                    job_a->ss[0]->decode_batch_stage0(job_a->ss.data(), job_a->rq.data(), (int) job_a->ss.size());
-                !r0.ok())
-                return failed(r0.message);
-            split_pipe_->launch(std::move(job_a));
-            const basalt::model::Result r0b =
-                job_b->ss[0]->decode_batch_stage0(job_b->ss.data(), job_b->rq.data(), (int) job_b->ss.size());
-            std::unique_ptr<SplitPipeJob> done_a = split_pipe_->wait_stage1();
-            if (!r0b.ok()) return failed(r0b.message);
-            DraftPlan dp;
-            if (!accept_job(*done_a, dp)) return false;
-            if (done_a->ss[0]->split_pipeline_draft_on_stage1()) {
-                if (!draft_and_end_job(*done_a, dp, /*card1_busy=*/false)) return false;
-                stats_lookups_begin();
-                split_pipe_->launch(std::move(job_b));
-                return true;
+    // The 2-card split pipeline primes when >= 2 decoding slots can split into two balanced microbatches.
+    const bool pipe_ready = n_act >= 2 && !any_reading && all_act_pipe_ok();
+    std::unique_ptr<SplitPipeJob> job_a, job_b;
+    // Verifiers whose windows are wider than a round packs (split_pipeline_rows) give the two microbatches those rows: the
+    // slots are halved by number and each half is planned within its own share of the pipelined round's rows, rather
+    // than the round's windows cut in two.
+    const int pipe_rows = pipe_ready ? slot_session(act[0]).split_pipeline_rows() : 0;
+    std::vector<std::vector<size_t>> wide_groups;
+    if (pipe_rows > 0 && split_pipeline_wide_eligible(2 * pipe_rows, n_act, (n_act + 1) / 2))
+        wide_groups = split_pipeline_groups(std::vector<int>((size_t) n_act, 1), pipe_rows);
+    if (wide_groups.size() == 2) {
+        std::unique_ptr<SplitPipeJob>* const jobs[2] = {&job_a, &job_b};
+        for (size_t j = 0; j < 2; ++j) {
+            std::vector<int> slots_j;
+            for (const size_t i : wide_groups[j]) slots_j.push_back(act[i]);
+            const int n_j = (int) slots_j.size();
+            std::vector<SlotWin> wins_j;
+            std::vector<int> rows_j;
+            int spec_j = 0, slot_cap_j = 0;
+            bool confident_j = false;
+            plan_windows(slots_j, n_act, split_pipeline_row_budget(2 * pipe_rows, n_j, n_act, spec), wins_j, rows_j, spec_j,
+                         slot_cap_j, confident_j, n_j, n_j);
+            std::vector<size_t> own;
+            for (size_t i = 0; i < slots_j.size(); ++i) own.push_back(i);
+            *jobs[j] = make_job(slots_j, wins_j, own, spec_j, slot_cap_j, n_act, confident_j);
+            (*jobs[j])->share = n_j;
+        }
+    } else {
+        plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act);
+        if (pipe_ready) {
+            const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap);
+            if (pgroups.size() == 2) {
+                job_a = make_job(act, wins, pgroups[0], spec_cap, per_slot_cap, n_act, confident);
+                job_b = make_job(act, wins, pgroups[1], spec_cap, per_slot_cap, n_act, confident);
             }
+        }
+    }
+    if (job_a && job_b) {
+        if (!split_pipe_) split_pipe_.reset(new SplitPipe());
+        stats_lookups_begin();
+        if (const basalt::model::Result r0 =
+                job_a->ss[0]->decode_batch_stage0(job_a->ss.data(), job_a->rq.data(), (int) job_a->ss.size());
+            !r0.ok())
+            return failed(r0.message);
+        split_pipe_->launch(std::move(job_a));
+        const basalt::model::Result r0b =
+            job_b->ss[0]->decode_batch_stage0(job_b->ss.data(), job_b->rq.data(), (int) job_b->ss.size());
+        std::unique_ptr<SplitPipeJob> done_a = split_pipe_->wait_stage1();
+        if (!r0b.ok()) return failed(r0b.message);
+        DraftPlan dp;
+        if (!accept_job(*done_a, dp)) return false;
+        if (done_a->ss[0]->split_pipeline_draft_on_stage1()) {
+            if (!draft_and_end_job(*done_a, dp, /*card1_busy=*/false)) return false;
             stats_lookups_begin();
             split_pipe_->launch(std::move(job_b));
-            return draft_and_end_job(*done_a, dp, /*card1_busy=*/true);
+            return true;
         }
+        stats_lookups_begin();
+        split_pipe_->launch(std::move(job_b));
+        return draft_and_end_job(*done_a, dp, /*card1_busy=*/true);
     }
 
     std::vector<std::vector<size_t>> groups =

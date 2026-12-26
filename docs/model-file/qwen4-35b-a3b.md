@@ -125,6 +125,12 @@ The published pack as BASE gives its IQ4_NL n-gram table (10.7 GiB, a 39.0 GiB p
 48.6 GiB); KLD 0.0360 against 0.0321, the same decode speed without drafting
 ([precision](../precision/qwen4-35b-a3b.md#exl3-packs)).
 
+A GGUF that carries its next-n draft layer (`blk.40.nextn.*`, block_count 41; Unsloth's and bartowski's do) converted without
+`--sections-from` keeps it: the layer's Q8_0 projections go to `mtp/dense` as stored, its norms, routers and hyper-connection
+matrices are written in the forms the official pack uses, and its routed experts are rounded to Q2_0 blobs (a Q8_0 GGUF's
+values, not the BF16 checkpoint's). The shipped Qwen4 draft vocabulary is added when the GGUF's vocabulary matches it.
+With `--sections-from` the drafter is BASE's, as above.
+
 - The checkpoint's `ngram_embedding.safetensors` has rows of 128 values (`n_embd` 2048 / 16); the engine's EXL3 n-gram rows
   (`180 + K`) are 160, so `--ngram-from-base` keeps BASE's table.
 - Leave `cal_trace.safetensors` (calibration input ids) out of the download: the converter refuses a non-shard file that is

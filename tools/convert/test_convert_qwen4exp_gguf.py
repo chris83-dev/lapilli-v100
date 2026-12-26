@@ -101,6 +101,8 @@ class NextnTest(unittest.TestCase):
         self.assertNotIn("qwen4exp.nextn_predict_layers", md)
         self.assertEqual(md["qwen4exp.attention.recurrent_layers"], [True, False])
         self.assertEqual(md["qwen4exp.attention.compress_ratios"], [0, 4])
+        self.assertEqual(set(m.nextn), {"blk.2.ffn_gate_exps.weight", "blk.2.hc_attn_down_inject.weight", "blk.2.nextn.eh_proj.weight"})
+        self.assertEqual(m.nextn_layers, [2])
         # lists that are not per layer keep their length, even one as long as the layer count
         self.assertEqual(md["qwen4exp.ple.layers"], [1])
         self.assertEqual(md["qwen4exp.ple.head_offsets"], [0, 7, 14])
@@ -133,6 +135,114 @@ class NextnTest(unittest.TestCase):
     def test_no_main_layer_left_is_refused(self):
         with self.assertRaises(S.ConvertError):
             A.for_architecture("qwen4exp").split_source(self.model(self.tensors()), {**self.MD, "qwen4exp.nextn_predict_layers": 3})
+
+
+class GgufMtpTest(unittest.TestCase):
+    """The next-n layer of a GGUF as the pack's drafter: the dense tensors under the official pack's names, in its forms."""
+    H, FF, NE, LOW, HC, L = 64, 64, 2, 32, 2, 5
+
+    def setUp(self):
+        H, FF, NE, LOW, HC = self.H, self.FF, self.NE, self.LOW, self.HC
+        rng = np.random.default_rng(7)
+        f = lambda *s: rng.standard_normal(s).astype(np.float32)
+        bf = lambda x: (x.view(np.uint32) >> 16).astype("<u2")      # exact for values already rounded below
+        trunc = lambda x: (x.view(np.uint32) & 0xFFFF0000).view(np.float32)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        path = Path(self.tmp.name) / "a.gguf"
+        # name -> (data, shape in GGUF order, type); the GGUF stores the dense matrices as Q8_0 rows
+        q8 = lambda rows, cols: (S.q8_0(f(rows, cols)), [cols, rows], "Q8_0")
+        mats = {"attn_q": q8(2 * H, H), "attn_k": q8(32, H), "attn_v": q8(32, H), "attn_output": q8(H, 2 * H),
+                "ffn_gate_shexp": q8(FF, H), "ffn_up_shexp": q8(FF, H), "ffn_down_shexp": q8(H, FF),
+                "hc_attn_up": q8(4 * H, LOW), "hc_ffn_up": q8(4 * H, LOW),
+                "nextn.eh_proj": q8(H, 2 * H), "nextn.hc_head_down": q8(LOW, 4 * H), "nextn.hc_head_up": q8(4 * H, LOW)}
+        # the BF16 down+inject rows and indexer: values BF16 holds exactly
+        bfm = {}
+        for n, rows, cols in (("hc_attn_down_inject", LOW + HC, 4 * H), ("hc_ffn_down_inject", LOW + HC, 4 * H),
+                              ("indexer.q_proj", 8, H), ("indexer.k_proj", 4, H)):
+            v = trunc(f(rows, cols))
+            bfm[n] = v
+            mats[n] = (bf(v).tobytes(), [cols, rows], "BF16")
+        norms = {"attn_q_norm": 8, "attn_k_norm": 8, "hc_attn_norm": 4 * H, "hc_ffn_norm": 4 * H, "indexer.q_norm": 4,
+                 "indexer.k_norm": 4, "nextn.enorm": H, "nextn.hnorm": 4 * H, "nextn.hc_head_norm": 4 * H}
+        for n, k in norms.items():
+            mats[n] = (f(k).tobytes(), [k], "F32")
+        mats["ffn_gate_inp"] = (f(NE, H).tobytes(), [H, NE], "F32")
+        mats["ffn_gate_inp_shexp"] = (f(H).tobytes(), [H], "F32")
+        for n, dims in (("ffn_gate_exps", [H, FF, NE]), ("ffn_up_exps", [H, FF, NE]), ("ffn_down_exps", [FF, H, NE])):
+            mats[n] = (S.q8_0(f(NE * dims[1], dims[0])), dims, "Q8_0")
+        self.mats, self.bfm, off = mats, bfm, 0
+        self.nextn = {}
+
+        class G:
+            data_start = 0
+        with open(path, "wb") as out:
+            for n, (data, shape, ty) in mats.items():
+                t = TensorInfo(f"blk.{self.L}.{n}.weight", shape, 0, ty, off)
+                assert t.expected_bytes() == len(data), n
+                out.write(data)
+                self.nextn[t.name] = (G, t, path)
+                off += len(data)
+
+        class M:
+            pass
+        self.model = M()
+        self.model.nextn = self.nextn
+        self.m = S.GgufMtp(self.model, self.L, H, LOW, HC)
+        self.dense = b"".join(self.m.dense_chunks())
+        self.index = {l.split()[0]: l.split() for l in self.m.dense_index().decode().splitlines()}
+
+    def tensor(self, name):
+        _, kind, rows, cols, off, n = self.index[name]
+        return kind, int(rows), int(cols), self.dense[int(off):int(off) + int(n)]
+
+    def test_the_dense_names_and_forms_are_the_official_packs(self):
+        H, LOW, HC = self.H, self.LOW, self.HC
+        want = {"fc_embedding.weight": ("q8_0", H, H), "fc_hidden.weight": ("q8_0", H, H),
+                "pre_fc_norm_embedding.weight": ("f32", 1, H), "pre_fc_norm_hidden.weight": ("f32", 1, 4 * H),
+                "hyper_connection_mixer.hc_norm.weight": ("f32", 1, 4 * H),
+                "hyper_connection_mixer.input_mix_weight_down.weight": ("bf16", LOW, 4 * H),
+                "hyper_connection_mixer.input_mix_weight_up.weight": ("bf16", 4 * H, LOW),
+                "attn_hyper_connection.block_inject_weight.weight": ("bf16", HC, 4 * H),
+                "mlp_hyper_connection.input_mix_weight_down.weight": ("bf16", LOW, 4 * H),
+                "mlp.gate.weight": ("bf16", self.NE, H), "mlp.shared_expert_gate.weight": ("bf16", 1, H),
+                "self_attn.indexer.index_qk_proj.weight": ("q8_0", 12, H), "self_attn.indexer.q_layernorm.weight": ("f32", 1, 4),
+                "self_attn.q_proj.weight": ("q8_0", 2 * H, H), "self_attn.o_proj.weight": ("q8_0", H, 2 * H),
+                "mlp.shared_expert.down_proj.weight": ("q8_0", H, self.FF)}
+        self.assertEqual(len(self.index), 29)
+        for name, (kind, rows, cols) in want.items():
+            got = self.tensor(name)
+            self.assertEqual(got[:3], (kind, rows, cols), name)
+        self.assertTrue(all(int(r[4]) % 256 == 0 for r in self.index.values()))
+
+    def test_eh_proj_splits_by_columns_embedding_first(self):
+        H = self.H
+        eh = np.frombuffer(self.mats["nextn.eh_proj"][0], np.uint8).reshape(H, 2 * H // 32 * 34)
+        half = H // 32 * 34
+        self.assertEqual(self.tensor("fc_embedding.weight")[3], eh[:, :half].tobytes())
+        self.assertEqual(self.tensor("fc_hidden.weight")[3], eh[:, half:].tobytes())
+
+    def test_down_inject_splits_by_rows_down_first(self):
+        v = self.bfm["hc_ffn_down_inject"]
+        bits = lambda x: (x.view(np.uint32) >> 16).astype("<u2").tobytes()
+        self.assertEqual(self.tensor("mlp_hyper_connection.input_mix_weight_down.weight")[3], bits(v[:self.LOW]))
+        self.assertEqual(self.tensor("mlp_hyper_connection.block_inject_weight.weight")[3], bits(v[self.LOW:]))
+
+    def test_indexer_projection_is_q_rows_then_k_rows(self):
+        both = np.concatenate([self.bfm["indexer.q_proj"], self.bfm["indexer.k_proj"]])
+        self.assertEqual(self.tensor("self_attn.indexer.index_qk_proj.weight")[3], S.q8_0(both))
+
+    def test_one_q2_0_blob_per_expert_in_the_engines_size(self):
+        blobs = list(self.m.expert_chunks())
+        self.assertEqual(len(blobs), self.NE)
+        self.assertEqual({len(b) for b in blobs}, {3 * (self.H * self.FF * 18 // 64)})
+        self.assertEqual(sum(len(b) for b in blobs), self.m.expert_bytes)
+        self.assertNotEqual(blobs[0], blobs[1])
+
+    def test_a_draft_layer_missing_a_tensor_is_refused(self):
+        del self.nextn[f"blk.{self.L}.nextn.hc_head_up.weight"]
+        with self.assertRaises(S.ConvertError):
+            S.GgufMtp(self.model, self.L, self.H, self.LOW, self.HC)
 
 
 @unittest.skipUnless(os.environ.get("BASALT_QWEN4_GGUF_DIR"), "set BASALT_QWEN4_GGUF_DIR to convert llama.cpp's tiny Qwen4 GGUFs")

@@ -42,11 +42,13 @@ Inputs
   --dspark FILE|DIR  deepseek41 only: the drafter GGUF or the matching release directory with its mtp.* shards
   --mtp-source DIR   the draft layer's BF16 tensors from `mtp_fetch.py fetch --out DIR`; without it there is no drafter.
                      They are Qwen3.8-Flash-Next's: for another model of the architecture (Qwen4-35B-A3B) the drafter comes
-                     from a pack of that model, with --sections-from
+                     from a pack of that model, with --sections-from, or from the GGUF's own next-n layer (Qwen4 GGUFs of
+                     Unsloth and others carry it as the last block): without --mtp-source and --sections-from the converter
+                     writes that layer as the drafter, its routed experts rounded to Q2_0 blobs
   --mtp-dense FILE   a tuned `mtp/dense` section (raw bytes, same layout as the source; needs --mtp-source); the packs
                      with a self-distilled MTP layer carry one. Its size is checked and its SHA-256 goes to meta.mtp.
                      With --sections-from and --checkpoint it replaces the mtp/dense copied from BASE (same size required)
-  --draft-vocab FILE the token subset the draft head may propose (int32 ids; needs --mtp-source)
+  --draft-vocab FILE the token subset the draft head may propose (int32 ids; needs --mtp-source or a GGUF next-n layer)
 
 From an NVFP4 checkpoint (--sections-from with --checkpoint)
   --checkpoint DIR   NVIDIA Model Optimizer's NVFP4 safetensors (config.json, the model-NNNNN-of-NNNNN shards, the FP8
@@ -208,7 +210,7 @@ from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, m
                          mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
-from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
+from convert_sources import from_checkpoint, from_exl3, qwen4_draft_vocab, requant_dense  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
 
 
@@ -322,8 +324,6 @@ def convert(a) -> None:
     for p in side:
         if not p.is_file():
             die(f"missing input: {p}")
-    if a.draft_vocab and not a.mtp_source:
-        die("--draft-vocab needs --mtp-source")
     if a.mtp_dense and not a.mtp_source:
         die("--mtp-dense needs --mtp-source")
 
@@ -357,10 +357,24 @@ def convert(a) -> None:
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
             experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
+        nextn_layers = getattr(model, "nextn_layers", None)
+        if mtp is None and base is None and nextn_layers and len(nextn_layers) == 1:
+            # the GGUF's own draft layer, in the form the engine reads the official pack's: Q2_0 expert blobs, Q8_0 projections
+            kg = kv.get("general.architecture")
+            mtp = S.GgufMtp(model, nextn_layers[0], kv[f"{kg}.embedding_length"], kv.get(f"{kg}.hyper_connection.low_rank", 0),
+                            kv.get(f"{kg}.hyper_connection.count", 0))
+            print(f"the GGUF's draft layer blk.{nextn_layers[0]} becomes the pack's drafter (Q2_0 experts, rounded from "
+                  f"{model.nextn[f'blk.{nextn_layers[0]}.ffn_gate_exps.weight'][1].type_name})", flush=True)
+        elif nextn_layers and mtp is None and base is None:
+            print(f"note: the GGUF has {len(nextn_layers)} draft layers; the pack has no drafter (give --mtp-source or --sections-from)",
+                  flush=True)
         if mtp is not None:
             mtp.check_width(kv.get(f"{kv.get('general.architecture')}.embedding_length"))
+        if a.draft_vocab and mtp is None:
+            raise S.ConvertError("--draft-vocab needs --mtp-source or an MTP layer in the GGUF")
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
-        draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
+        draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else (
+            qwen4_draft_vocab(n_vocab) if isinstance(mtp, S.GgufMtp) and n_vocab else None)
         if base is not None:
             if not same_tokens(base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens"), kv.get("tokenizer.ggml.tokens")):
                 die(f"{a.sections_from}'s vocabulary differs from the GGUF's; its drafter and vision sections would not fit")
@@ -518,7 +532,8 @@ def convert(a) -> None:
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
                                                   "expert_format": "q2_0", "draft_vocab": draft_vocab is not None,
                                                   "dense": ({"tuning": "self_distilled", "sha256": mtp.tuned_sha256}
-                                                            if mtp.tuned else {"tuning": None})},
+                                                            if mtp.tuned else {"tuning": None}),
+                                                  **getattr(mtp, "meta_extra", {})},
                 "vision": base_meta.get("vision") if base is not None else None if not vision else {"mmproj": "vision/mmproj", "mmproj_bytes": mmproj.stat().st_size,
                                                     "extra": [v[0] for v in vision_extra]},
                 **({"dspark": dspark_record(dict(job.rows)["dspark/gguf"])} if dspark else {}),

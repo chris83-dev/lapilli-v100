@@ -88,7 +88,9 @@ class Qwen4Exp(Arch):
         blocks (block_count 41 for Qwen4-35B-A3B, `blk.40.nextn.*` beside an ordinary block's tensors). The engine reads no
         drafter from a qwen4exp GGUF's blocks: kept, the layer would become one more main layer. So its tensors leave the source,
         and the metadata reads as the GGUF without them (llama.cpp's own split of the same model: block_count 40, no
-        nextn_predict_layers, the per-layer arrays one entry shorter); the drafter comes from --sections-from or there is none.
+        nextn_predict_layers, the per-layer arrays one entry shorter). A single draft layer is kept in `model.nextn` (name -> where entry)
+        and `model.nextn_layers`, for model_sections.GgufMtp to write as the pack's drafter; with --sections-from or --mtp-source the
+        drafter comes from there instead, and with several draft layers there is none.
         Returns the metadata as the rest of the conversion reads it."""
         k, n = int(kv.get("qwen4exp.nextn_predict_layers", 0) or 0), int(kv.get("qwen4exp.block_count", 0) or 0)
         from model_sections import ConvertError
@@ -106,6 +108,7 @@ class Qwen4Exp(Arch):
             if L not in markers:
                 raise ConvertError(f"blk.{L} is a next-n layer by qwen4exp.nextn_predict_layers but has no blk.{L}.nextn.* tensors")
         gone = [name for name in model.where if layer(name) in drop]
+        model.nextn, model.nextn_layers = {name: model.where[name] for name in gone}, sorted(drop)
         for name in gone:
             del model.where[name]
 
@@ -128,7 +131,7 @@ class Qwen4Exp(Arch):
             g.metadata.clear()
             g.metadata.update(new)
         print(f"note: blocks {', '.join(f'blk.{L}' for L in sorted(drop))} are the GGUF's next-n draft layer ({len(gone)} tensors): "
-              f"left out; the pack has {n - k} layers and takes its drafter from --sections-from, if given", flush=True)
+              f"left out of the main layers; the pack has {n - k} of them", flush=True)
         return trimmed(kv)
 
     def license(self, kv):

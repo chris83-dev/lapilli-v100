@@ -280,6 +280,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                            o.dmtp.empty() && !o.reproducible && !o.vision &&
                            cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
     if (pipe_batch_want) o.vram_reserve_mib += kPairMib0;
+    // (Lapilli) the adapters' tables (serve/api/lora.py counts them into --lora-vram-mib) keep their room out of the
+    // caches' reach, as the pipe's reserve does
+    if (o.lora_vram_mib > 0) {
+        o.vram_reserve_mib += o.lora_vram_mib;
+        basalt::log::info("basalt generate", "adapters: %d MiB of the reserve kept for the tables (--lora-vram-mib)",
+                          o.lora_vram_mib);
+    }
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);
     if (multi_gpu) {
         if (o.expert_profile.empty()) {

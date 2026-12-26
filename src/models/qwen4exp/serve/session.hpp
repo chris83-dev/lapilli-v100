@@ -66,6 +66,15 @@ public:
     basalt::model::Result set_logit_bias(const float* bias) override;
     basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
     void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
+    // (Lapilli) the adapters this slot's next requests run with (model/adapter.hpp; lora.hpp): the engine's head takes
+    // them from its table when a window stages this slot's rows
+    basalt::model::Result set_adapters(const basalt::kernels::lora::Mix& mix) override {
+        for (int s = 0; s < basalt::kernels::lora::kMixed && mix.who[s] >= 0; ++s)
+            if (!e_.head_lora_.placed(mix.who[s]))
+                return {basalt::model::Status::Error, "qwen4exp: no adapter " + std::to_string(mix.who[s]) + " is placed"};
+        if (b_ >= 0 && (size_t) b_ < e_.slot_mix_.size()) e_.slot_mix_[(size_t) b_] = mix;
+        return {};
+    }
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return true; }
     bool split_pipeline_overlap_check() const override;

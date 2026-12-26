@@ -142,6 +142,9 @@ Verifier::~Verifier() {
     for (auto& kv : commit_gm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
     if (arena_b_) cudaFree(arena_b_);
+    if (lora_mix_d_) cudaFree(lora_mix_d_);   // (Lapilli) the head's adapters' scratch
+    if (lora_ring_) cudaFreeHost(lora_ring_);
+    if (lora_h_) cudaFree(lora_h_);
     if (row_bias_device_) cudaFree(row_bias_device_);
     if (row_mask_device_) cudaFree(row_mask_device_);
     if (lp_buf_) cudaFree(lp_buf_);

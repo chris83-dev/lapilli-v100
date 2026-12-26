@@ -84,6 +84,10 @@ bool Verifier::WindowRecorder::head() {
         if (taps_last && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
             cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
         if (v_.head_ != nullptr && v_.head_->loaded()) {
+            // (Lapilli) with an adapter on the head, every row is scored exactly: the delta can promote a token outside
+            // any screened list (the reason needs_exact_head exists for a logit bias), so the two-stage branches below
+            // are not taken and the whole head runs
+            const bool lx = v_.lora_tables_ != nullptr && v_.lora_tables_->n > 0;
             try {
                 if (!head_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
                 // rows [0, n) of `w` into y (T rows of n); the same kernel and bits as the whole head
@@ -102,12 +106,12 @@ bool Verifier::WindowRecorder::head() {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
                     // the list's rows exact, the rest bounded by their top 6 bits; the list length is the device's
                     // head_keep_d_ (the request's, 0: every row exact), so one recorded window serves every request
-                    if (v_.head_keep_d_ != nullptr && T <= i8p_vhead_columns())
+                    if (!lx && v_.head_keep_d_ != nullptr && T <= i8p_vhead_columns())
                         i8p_vhead(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_,
                                   v_.head_keep_d_, v_.vhead_scratch_, cs);
                     else
                         i8p_head(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
-                } else if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
+                } else if (!lx && v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
                     // the peer's share (hs_launch) screens its rows against CUDA0's thresholds and lists its scored
                     // entries; CUDA0 posts the input first (the screen's wave fills the card, so a post launched beside it
                     // waits for the screen's end and the peer's share starts that late), then writes the list into its columns
@@ -163,14 +167,14 @@ bool Verifier::WindowRecorder::head() {
                     if (!ok) { err = "verify: the split head's hand-off failed"; return false; }
                 } else if (v_.head_->type() == 13 && q5k_head_supported((int) N, T))   // the same bits, one wave
                     q5k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
-                else if (v_.head_->type() == 14 && v_.vhead_scratch_ != nullptr && q6k_vhead_supported((int) N, (int) v_.n_vocab_, T))
+                else if (!lx && v_.head_->type() == 14 && v_.vhead_scratch_ != nullptr && q6k_vhead_supported((int) N, (int) v_.n_vocab_, T))
                     q6k_vhead(v_.head_->vproxy(), v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                               v_.vhead_scratch_, cs, v_.batch_rec_ ? nullptr : v_.head_from_d_);
                 else if (v_.head_->type() == 14 && q6k_head_supported((int) N, T))
                     q6k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
                 // the exact list's rows, the rest bounded; a batch window's list length is 0, so with the two-stage
                 // split too every row is scored here on CUDA0
-                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= kVerifySegMaxT)   // (a wider window: every row exact, the plain head)
+                else if (!lx && v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= kVerifySegMaxT)   // (a wider window: every row exact, the plain head)
                     q80p_vhead(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                                v_.head_keep_d_, v_.vhead_scratch_, cs);
                 else if (v_.head_->planes())
@@ -180,6 +184,27 @@ bool Verifier::WindowRecorder::head() {
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
                 return false;
+            }
+            if (lx) {   // (Lapilli) the adapters' B (A x) added to the logits' rows, from the head's FP32 input; the
+                // kernels read the rows' mixes at the replay, so a captured window takes each replay's adapters
+                lora::Down d{};
+                lora::Up u{};
+                d.n = u.n = v_.lora_tables_->n;
+                for (int i = 0; i < d.n; ++i) {
+                    d.id[i] = u.id[i] = v_.lora_tables_->id[i];
+                    d.a[i] = v_.lora_tables_->a[i];
+                    d.rank[i] = v_.lora_tables_->rank[i];
+                    u.out[0].b[i] = v_.lora_tables_->b[i];
+                    u.out[0].rank[i] = v_.lora_tables_->rank[i];
+                    u.out[0].r0[i] = 0;
+                    u.out[0].unscale[i] = v_.lora_tables_->unscale[i];
+                }
+                u.nout = 1;
+                u.out[0].y = v_.head_logits_;
+                u.out[0].ldy = v_.n_vocab_;
+                u.out[0].n = (int) v_.n_vocab_;
+                lora::down(d, lora::X::F32, v_.head_mixed_, N, (int) N, T, v_.lora_mix_d_, v_.lora_h_, v_.lora_tables_->hr, cs);
+                lora::up(u, T, v_.lora_mix_d_, v_.lora_h_, v_.lora_tables_->hr, cs);
             }
         }
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that

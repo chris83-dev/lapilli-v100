@@ -17,7 +17,7 @@ namespace {
 // before (the engine's own placement of every byte), so plan and attach have nothing left to do.
 class ServedModel final : public basalt::model::LoadedModel {
 public:
-    ServedModel(int64_t n_vocab, int64_t n_embd, int64_t n_layers) {
+    ServedModel(Engine& e, int64_t n_vocab, int64_t n_embd, int64_t n_layers) : e_(e) {
         desc_.arch = "qwen4exp";
         desc_.n_vocab = n_vocab;
         desc_.n_embd = n_embd;
@@ -31,8 +31,19 @@ public:
     basalt::model::Result attach(const basalt::model::LoadRequest&, std::vector<std::unique_ptr<basalt::model::ModelSession>>&) override {
         return {basalt::model::Status::Error, "qwen4exp starts through its own load"};
     }
+    // (Lapilli) adapters (lora_book.hpp): the head alone (output.weight) takes them; the engine places their tables
+    void lora_model(basalt::lora::Model& out) const override {
+        out.family = "qwen4exp";
+        out.layers = desc_.n_layers;
+        out.sites.push_back({"output.weight", desc_.n_embd, desc_.n_vocab});
+    }
+    basalt::model::Result lora_load(int number, const basalt::lora::Fitted& fitted, uint64_t fingerprint) override {
+        return e_.lora_load(number, fitted, fingerprint);
+    }
+    basalt::model::Result lora_drop(int number) override { return e_.lora_drop(number); }
 
 private:
+    Engine& e_;
     basalt::model::ModelDesc desc_;
 };
 
@@ -332,7 +343,7 @@ int Engine::serve() {
     const int n = std::max(o.batch, 1);
     slot_shared.set_slots(n);
     basalt::model::Started started;
-    started.model = std::make_unique<ServedModel>(n_vocab, g.n_embd, g.n_layers);
+    started.model = std::make_unique<ServedModel>(*this, n_vocab, g.n_embd, g.n_layers);
     for (int b = 0; b < n; ++b) started.sessions.push_back(std::make_unique<Session>(*this, b));
     const basalt::model::ModelAdapter* adapter = basalt::model::find_adapter("qwen4exp");
     if (adapter == nullptr) {

@@ -170,6 +170,8 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     if (dm && !dm_begin(err, nullptr)) return false;
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
+    // (Lapilli) the window's rows' adapter mixes, one segment's mix on its rows
+    if (!stage_lora(R, rows, lens, S, err)) return false;
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const Clock::time_point run0 = Clock::now();
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(last_cap_)], cs_);

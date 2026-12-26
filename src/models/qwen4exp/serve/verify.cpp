@@ -268,6 +268,19 @@ int Engine::init_verify() {
     // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
     win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
     win_pool_user = n_stages > 1 ? (void*) &split_drive : (void*) &drive;
+    // (Lapilli) the adapters' verifiers: both chains over every stage (a headless one never reads the tables)
+    head_vers_.clear();
+    head_vers_.push_back(&ver);
+    if (pipe_batch_on) head_vers_.push_back(&ver_b);
+    for (const auto& gs : stages) {
+        head_vers_.push_back(&gs->ver);
+        if (pipe_batch_on) head_vers_.push_back(&gs->ver_b);
+    }
+    slot_mix_.assign((size_t) std::max(o.batch, 1), [] {
+        basalt::kernels::lora::Mix m{};
+        for (int s = 0; s < basalt::kernels::lora::kMixed; ++s) m.who[s] = -1;
+        return m;
+    }());
     return 0;
 }
 

@@ -9,6 +9,7 @@
 #include "loans.hpp"
 #include "loan_moves.hpp"
 #include "loan_return.hpp"
+#include "lora.hpp"
 #include "pipe_gate.hpp"
 #include "reading_claims.hpp"
 #include "tier_rank.hpp"
@@ -176,6 +177,9 @@ public:
     int init();
     int init_slots();
     int batch_check(basalt::model::Started& started);
+    // (Lapilli) the head's adapters (lora.hpp): the served model forwards LORA LOAD / LORA DROP here (lora_book.hpp)
+    basalt::model::Result lora_load(int number, const basalt::lora::Fitted& fitted, uint64_t fingerprint);
+    basalt::model::Result lora_drop(int number);
 
 private:
     friend class Session;
@@ -288,6 +292,13 @@ private:
     int hist_dev{};
     basalt::core::Verifier ver{};
     basalt::core::VerifyHits vh{};
+    // (Lapilli) the head's adapters (lora.hpp): the placed tables, each slot's request mix (Session::set_adapters), and
+    // the verifiers they run on (init_verify lists them; lora_attach places the tables and recaptures the windows)
+    HeadLora head_lora_;
+    std::vector<basalt::kernels::lora::Mix> slot_mix_;
+    std::vector<basalt::core::Verifier*> head_vers_;
+    bool lora_attach(std::string* err);
+    void lora_rows(basalt::kernels::lora::Mix* rows, int T, const int32_t* slots, const int* lens, int S);
     // --diag-fixed-experts: the windows' residency tables, no expert in VRAM (the host's, and one per card), so the CPU
     // pool computes every row of a window whatever the cards hold
     std::vector<int32_t> fixed_res{};

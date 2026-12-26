@@ -747,6 +747,12 @@ add_executable(qsa_scores_parity tests/models/qwen4exp/kernels/qsa_scores_parity
 target_include_directories(qsa_scores_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_scores_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME qsa_scores_parity COMMAND qsa_scores_parity 20)
+
+add_executable(qsa_volta_parity tests/models/qwen4exp/kernels/qsa_volta_parity.cpp)
+target_include_directories(qsa_volta_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(qsa_volta_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME qsa_volta_parity COMMAND qsa_volta_parity)
+set_tests_properties(qsa_volta_parity PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 add_executable(dequant_f16_parity tests/kernels/dequant_f16_parity.cpp)
 target_include_directories(dequant_f16_parity PRIVATE ${_gpu_include_directories})

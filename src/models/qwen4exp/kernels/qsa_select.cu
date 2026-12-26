@@ -30,6 +30,7 @@
 #include "qsa_select_cluster.cuh"
 #include "qsa_select_entry.cuh"
 #include "qsa_select_two_pass.cuh"
+#include "qsa_select_volta.cuh"
 
 namespace basalt::kernels {
 

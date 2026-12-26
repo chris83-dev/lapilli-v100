@@ -23,6 +23,9 @@ using namespace verify_detail;
 
 int Verifier::head_keep() const {
     using namespace basalt::kernels;
+    // (Lapilli) with an adapter on the head every row is scored exactly: a screened row's exact pass would rewrite the
+    // logits without the delta (head_exact_again), and the delta can promote a token outside any list
+    if (lora_tables_ != nullptr && lora_tables_->n > 0) return 0;
     if (!head_sampling_) return 1;   // the recorded greedy pick only
     if (sampling_.logit_bias != nullptr) return 0;
     if (hist_d_ != nullptr && sampling_.penalty_last_n > 0 &&

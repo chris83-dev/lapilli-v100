@@ -183,6 +183,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
+    // (Lapilli) the window's rows' adapter mixes, queued behind everything before on the window's stream
+    if (!stage_lora(T, nullptr, nullptr, 0, err)) {
+        if (tail) { release_gpu_waits(5000); (void) peer_released(); }
+        return false;
+    }
     // --exp window_fill=N (a test's): N no-op memsets queued behind the window, as other work can fill the stream's
     // hardware queue; a launch then blocks in the driver until the window moves (window_fill_test.py)
     static const int fill = (int) basalt::core::exp_flag("window_fill", 0);

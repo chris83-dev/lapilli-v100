@@ -26,7 +26,9 @@
 #include <cstdio>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/kernels/lora.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/decode/lora_head.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
@@ -314,6 +316,17 @@ public:
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R_all` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
+    /// (Lapilli) Adapters on the head (lora_head.hpp): the placed tables, null for none (the head then runs as without
+    /// them, and no window captures an adapter's launches), and the provider that fills a window's rows' mixes at its
+    /// staging - `rows` (T of them, at least), the window's segments (`slots`/`lens`/`S`, null slots for a solo window's
+    /// rows).  Between requests only: a change recaptures the window graphs (invalidate_window_graphs does it).  False
+    /// with `err` when the scratch has no room (nothing is taken).
+    bool set_lora(const HeadLoraTables* tables,
+                  std::function<void(kernels::lora::Mix* rows, int T, const int32_t* slots, const int* lens, int S)> rows,
+                  std::string& err);
+    /// The window graphs go (an adapter was placed or dropped between requests: the captured heads read tables that
+    /// changed); the next window of each shape captures again.  Synchronizes the device first.
+    void invalidate_window_graphs();
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
     /// The 8-bit copies of every layer's hyper-connection matrices (and the head's) on the current device, from the
@@ -930,6 +943,17 @@ private:
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
     bool head_link_ = false;   // (Lapilli) the exact head split's hand-offs are kernels in a solo window (head_link.hpp)
+    // (Lapilli) adapters on the head (lora_head.hpp): the placed tables, the rows' mixes (device, read by the captured
+    // head at each replay; the pinned ring stages them per window), and the kernels' h scratch
+    const HeadLoraTables* lora_tables_ = nullptr;
+    std::function<void(kernels::lora::Mix* rows, int T, const int32_t* slots, const int* lens, int S)> lora_rows_;
+    kernels::lora::Mix* lora_mix_d_ = nullptr;
+    kernels::lora::Mix* lora_ring_ = nullptr;   // pinned, kLoraRing slots of kVerifyMaxT
+    int lora_slot_ = 0;
+    float* lora_h_ = nullptr;
+    /// Queue the window's rows' mixes on `cs_` behind everything queued before (the staging fills a pinned ring slot and
+    /// copies the whole buffer); nothing when no tables are set.
+    bool stage_lora(int T, const int32_t* slots, const int* lens, int S, std::string& err);
 };
 
 static_assert(Verifier::batch_graph_bucket(1, 256) == 1 && Verifier::batch_graph_bucket(32, 256) == 32);

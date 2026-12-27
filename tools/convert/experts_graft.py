@@ -151,25 +151,75 @@ def _copy(src, dst, n: int, sums) -> None:
         left -= len(b)
 
 
-def copy_with(newer_path: Path, base: Path, out: Path, force: bool) -> str:
-    """BASE with NEWER's experts, written as <out>.partial and renamed at its end; returns the new file's SHA-256."""
+MTP_FILES = {"mtp/dense": "mtp-dense.bin", "mtp/experts": "mtp-experts.bin"}
+
+
+class MtpSource:
+    """Read only the two drafter payloads. Compatibility checks use the donor directory's digests."""
+
+    def __init__(self, path: Path, base: Header):
+        self.sources = {}
+        if path.is_dir():
+            header = path / "header.bin"
+            if not header.is_file() or header.stat().st_size != HEADER_BYTES:
+                die(f"{header}: expected a complete {HEADER_BYTES}-byte header")
+            self.header = Header(header.read_bytes(), str(header))
+            self.files = [header]
+            for name, filename in MTP_FILES.items():
+                piece = path / filename
+                if not piece.is_file() or piece.stat().st_size != self.header.get(name)[1]:
+                    die(f"{piece}: missing or wrong size")
+                self.sources[name] = (piece, 0)
+                self.files.append(piece)
+        else:
+            self.header, pack = open_pack(path, one_file=False)
+            self.files = [Path(p) for p in pack.parts]
+            for name in MTP_FILES:
+                self.header.get(name)
+                where, offset, _ = pack.at(name)
+                self.sources[name] = (Path(where), offset)
+
+        if not base.get("mtp/draft_vocab")[1]:
+            die(f"{base.what}: empty draft vocabulary")
+        tokenizers = {n for n in base.sections if n.startswith("tokenizer/")}
+        if tokenizers != {n for n in self.header.sections if n.startswith("tokenizer/")}:
+            die("different tokenizer sections")
+        for name in sorted(tokenizers | {"tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/tokenizer.json",
+                                         "tokenizer/token_type.json", "experts.layout", "mtp/dense.index"}):
+            if not base.get(name)[1] or base.get(name)[1:] != self.header.get(name)[1:]:
+                die(f"{name}: incompatible MTP donor")
+        for name in MTP_FILES:
+            if not base.get(name)[1] or base.get(name)[1] != self.header.get(name)[1]:
+                die(f"{name}: incompatible size")
+        if all(base.get(n)[2] == self.header.get(n)[2] for n in MTP_FILES):
+            die(f"{base.what} already holds this drafter")
+
+
+def copy_with(newer_path: Path, base: Path, out: Path, force: bool, *, mtp: bool = False) -> str:
+    """Copy the base with replacement sections and record the donor in checkpoint metadata."""
     if not base.is_file():
         die(f"missing input: {base}")
-    newer = Newer(newer_path)
     b, _ = open_pack(base, one_file=True)
+    newer = MtpSource(newer_path, b) if mtp else Newer(newer_path)
+    if mtp and out.is_symlink():
+        die(f"{out} is a symbolic link")
     if out.exists():
         if out.samefile(base) or any(out.samefile(p) for p in newer.files if p.exists()):
             die(f"{out} is a file it reads")
         if not force:
             die(f"{out} exists; use --force to overwrite")
-    _, e_size, e_digest = b.get("experts")
-    _, n_size, n_digest = newer.header.get("experts")
-    if n_size != e_size:
-        die(f"experts: {e_size} bytes in {base}, {n_size} in {newer_path}: not the same model")
-    if b.get("experts.layout")[2] != newer.header.get("experts.layout")[2]:
-        die(f"experts.layout: {base} and {newer_path} lay their experts out differently")
-    if n_digest == e_digest:
-        die(f"{base} already holds these experts")
+    if mtp:
+        sources = newer.sources
+    else:
+        sources = {"experts": (newer.experts_file, newer.experts_at)}
+        _, e_size, e_digest = b.get("experts")
+        _, n_size, n_digest = newer.header.get("experts")
+        if n_size != e_size:
+            die(f"experts: {e_size} bytes in {base}, {n_size} in {newer_path}: not the same model")
+        if b.get("experts.layout")[2] != newer.header.get("experts.layout")[2]:
+            die(f"experts.layout: {base} and {newer_path} lay their experts out differently")
+        if n_digest == e_digest:
+            die(f"{base} already holds these experts")
     order = sorted(b.sections.items(), key=lambda kv: kv[1][0])
     end = HEADER_BYTES
     for name, (off, size, _) in order:
@@ -192,22 +242,31 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool) -> str:
     ck = meta.get("checkpoint") if isinstance(meta, dict) else None
     if not isinstance(ck, dict):
         die(f"{base}: its meta has no checkpoint record")
-    if ck.get("sections_from") is not None:
-        die(f"{base}: it already holds sections of another pack (checkpoint.sections_from)")
-    ck["experts"] = newer.experts_record
-    ck["sections_from"] = {"size": newer.header.total, "header_sha256": hashlib.sha256(newer.header.raw).hexdigest(),
-                           "copied": ["experts"]}
+    if mtp:
+        if ck.get("mtp_from") is not None:
+            die(f"{base}: it already records checkpoint.mtp_from")
+        record = "mtp_from"
+    else:
+        if ck.get("sections_from") is not None:
+            die(f"{base}: it already holds sections of another pack (checkpoint.sections_from)")
+        ck["experts"] = newer.experts_record
+        record = "sections_from"
+    ck[record] = {"size": newer.header.total, "header_sha256": hashlib.sha256(newer.header.raw).hexdigest(),
+                  "copied": list(sources)}
     new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     total = m_off + len(new_meta)
-    new = {"experts": (e_size, n_digest), "meta": (len(new_meta), hashlib.sha256(new_meta).digest())}
+    new = {name: newer.header.get(name)[1:] for name in sources}
+    new["meta"] = (len(new_meta), hashlib.sha256(new_meta).digest())
     head = build_header(0, 0, b"\0" * 32, total,
                         [(name, pt, off) + new.get(name, (size, digest)) for name, pt, off, size, digest in table], version=b.version)
 
     part = out.with_name(out.name + ".partial")
     whole = hashlib.sha256()
+    created = False
     try:
-        with base.open("rb") as fb, newer.experts_file.open("rb") as fe, part.open("wb") as w:
+        with base.open("rb") as fb, part.open("xb") as w:
+            created = True
             w.write(head)
             whole.update(head)
             pos = HEADER_BYTES
@@ -219,12 +278,16 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool) -> str:
                 w.write(gap)
                 whole.update(gap)
                 h = hashlib.sha256()
-                if name == "experts":
-                    fe.seek(newer.experts_at)
-                    _copy(fe, w, size, (h, whole))
-                    if h.digest() != n_digest:
-                        die(f"{newer_path}: its experts are not the ones its header names")
-                    print(f"experts: {size} bytes from {newer_path}, SHA-256 {n_digest.hex()} as its header says", flush=True)
+                if name in sources:
+                    source, offset = sources[name]
+                    with source.open("rb") as fe:
+                        fe.seek(offset)
+                        _copy(fe, w, size, (h, whole))
+                    if h.digest() != new[name][1]:
+                        if name == "experts":
+                            die(f"{newer_path}: its experts are not the ones its header names")
+                        die(f"{newer_path}: {name} digest mismatch")
+                    print(f"{name}: {size} bytes from {newer_path}, SHA-256 {h.hexdigest()} as its header says", flush=True)
                 elif name == "meta":
                     w.write(new_meta)
                     whole.update(new_meta)
@@ -238,9 +301,14 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool) -> str:
             os.fsync(w.fileno())
         if part.stat().st_size != total:
             die(f"{part}: {part.stat().st_size} bytes written, {total} expected")
-        os.replace(part, out)
+        if force or not mtp:
+            os.replace(part, out)
+        else:
+            os.link(part, out)
+            part.unlink()
     except BaseException:
-        part.unlink(missing_ok=True)
+        if created:
+            part.unlink(missing_ok=True)
         raise
     sha = whole.hexdigest()
     print(f"done: {out} is {total} bytes, SHA-256 {sha}", flush=True)

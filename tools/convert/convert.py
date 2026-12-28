@@ -721,6 +721,10 @@ def main():
                          "(default) or to NVFP4")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
+    ap.add_argument("--mtp-from", metavar="NEWER",
+                    help="with --sections-from BASE and --out, replace mtp/dense and mtp/experts together, "
+                         "keeping BASE's draft vocabulary. NEWER is a compatible pack or a directory with "
+                         "header.bin, mtp-dense.bin and mtp-experts.bin")
     ap.add_argument("--experts-from", metavar="NEWER",
                     help="with --sections-from BASE (Lapilli, tools/convert/experts_graft.py): BASE with the experts of NEWER, "
                          "a newer pack of the same model or the directory of its pieces (header.bin, experts.section, meta.section)")
@@ -737,6 +741,13 @@ def main():
     global _PART_CUT
     _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
     ModelWriter.section_limit = int(a.max_part_gb * 1e9)
+    if a.mtp_from is not None:
+        others = [k for k, v in vars(a).items() if k not in ("mtp_from", "sections_from", "out", "force") and v != ap.get_default(k)]
+        if not a.mtp_from or not a.sections_from or not a.out or others:
+            ap.error("--mtp-from takes --sections-from, --out and --force, and nothing else")
+        from experts_graft import copy_with
+        copy_with(Path(a.mtp_from), Path(a.sections_from), Path(a.out), a.force, mtp=True)
+        return
     if a.experts_from:   # (Lapilli) nothing else goes with it: every option left at its default
         others = [k for k, v in vars(a).items() if k not in ("experts_from", "sections_from", "out", "force") and v != ap.get_default(k)]
         if not a.sections_from or not a.out or others:

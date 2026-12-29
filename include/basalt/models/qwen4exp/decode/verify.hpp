@@ -92,6 +92,8 @@ public:
     ~Verifier();
     /// Free graphs and arenas on their owning cards. The verifier cannot run again.
     void give_back();
+    /// Drops the batch windows' graphs of more than `rows` rows (and their commits'), while no window is in flight.
+    void clear_batch_graphs_above(int rows);
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     /// Before init: the window's main stream outranks other streams' kernels (a prompt read running beside the windows).

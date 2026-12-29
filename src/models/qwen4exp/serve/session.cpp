@@ -77,7 +77,7 @@ int Session::round_rows(int slots) const {
         return b > 0 && want >= 2 * b ? want / b * b : b;
     }
     const int packed = batch_rows();
-    return packed > 0 ? round_draft_rows(slots, e_.ver.dm_rows(), e_.ver.max_t()) : 0;
+    return packed > 0 ? round_draft_rows(slots, e_.ver.dm_rows(), e_.serial_rows()) : 0;
 }
 
 // the batch windows' bucketed row counts captured at the start (Verifier::batch_graph_bucket): trim speculative
@@ -94,12 +94,10 @@ std::pair<int, int> Session::routed_experts() const {
     return e_.g.dense() ? std::pair<int, int>{0, 0} : std::pair<int, int>{(int) e_.g.n_expert, (int) e_.g.n_expert_used};
 }
 
-// a round packs a window to the rows its experts are planned the same way at: the whole window with every expert resident,
-// the device-planned tail's rows while some are out (a wider window would plan on the host, and its rows differ), and at
-// most kVerifyHostMaxT rows when no tail is built (every window is host-planned)
+// Ordinary rounds retain the serial row limit and partial-resident device-plan packing policy.
 int Session::batch_rows() const {
     if (e_.solo() || e_.turns) return 0;
-    return window_pack_rows(e_.ver.zero_doorbell(), e_.ver.dm_rows(), e_.ver.max_t());
+    return window_pack_rows(e_.ver.zero_doorbell(), e_.ver.dm_rows(), e_.serial_rows());
 }
 // a window holds up to the verifier's rows in either mode: experts leaving VRAM between a window's packing and its run turn
 // it into a host-planned one, whose tables hold as many rows (expert_dispatch.cpp's kMaxWindowRows)

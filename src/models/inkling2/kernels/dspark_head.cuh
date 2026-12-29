@@ -487,7 +487,9 @@ __device__ __forceinline__ void pick_or_draw_block(px::Final& f, int n, int n_ti
             q_ids_row[j] = -1;
             q_p_row[j] = 0.0f;
         }
-        *prev = s_id[pick_idx];
+        const int chosen = s_id[pick_idx];
+        f.cnt = chosen;   // head_final_kernel takes the pick from f.cnt, not from *prev
+        *prev = chosen;
         // Keep full [0, 1] dynamic range so all 9 DraftPolicy bins separate uncertain vs confident tokens cleanly.
         *conf_out = p_max_t1;
     }

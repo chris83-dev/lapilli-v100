@@ -465,4 +465,192 @@ void test_head_base_batch() {
     cudaStreamDestroy(st);
 }
 
+// The Philox draw, host side - a transcription of the kernel's `philox_uniform` (src/kernels/cuda/philox.cuh) so the
+// DRAWN pick can be pinned against the exported proposal.  `__umulhi(a, b)` is the high half of a 32x32 multiply,
+// spelled `(uint32_t)(((uint64_t) a * b) >> 32)` here; purpose is kPhiloxDraft (1).
+float host_philox_uniform(uint64_t seed, uint64_t counter, uint32_t purpose) {
+    uint32_t c0 = (uint32_t) counter, c1 = (uint32_t) (counter >> 32);
+    uint32_t c2 = (uint32_t) seed, c3 = (uint32_t) (seed >> 32);
+    for (int i = 0; i < 10; ++i) {
+        const uint32_t hi0 = (uint32_t) (((uint64_t) 0x9E3779B9u * c0) >> 32);
+        const uint32_t hi1 = (uint32_t) (((uint64_t) 0xBB67AE85u * c2) >> 32);
+        const uint32_t lo0 = 0x9E3779B9u * c0;
+        const uint32_t lo1 = 0xBB67AE85u * c2;
+        const uint32_t n0 = hi1 ^ c1 ^ (uint32_t) i;
+        const uint32_t n1 = lo1;
+        const uint32_t n2 = hi0 ^ c3 ^ purpose;
+        const uint32_t n3 = lo0;
+        c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+    }
+    return (float) (c0 >> 8) * (1.0f / 16777216.0f);
+}
+
+// Whether `got` is the token the Philox draw at (seed, pos + 1 + step_i, kPhiloxDraft) takes out of an exported
+// proposal (q_ids, q_p) in sorted order: the first entry whose cumulative q passes u.  The kernel accumulates in
+// double over its exact q and exports q_p as float, so a neighbour of the entry u lands a hair either side of the
+// cumulative boundary is accepted too.
+bool draw_matches(int32_t got, const int32_t* q_ids, const float* q_p, uint64_t seed, int32_t pos, int step_i) {
+    const double u = (double) host_philox_uniform(seed, (uint64_t) ((int64_t) pos + 1 + step_i), 1u /* kPhiloxDraft */);
+    double cum = 0.0;
+    int32_t last = -1;
+    for (int j = 0; j < kDsQMax; ++j) {
+        if (q_ids[j] < 0) break;
+        last = q_ids[j];
+        const double before = cum;
+        cum += (double) q_p[j];
+        if (u < cum) {
+            if (got == q_ids[j]) return true;
+            if (std::fabs(u - before) < 1e-5 || std::fabs(u - cum) < 1e-5) {
+                if (j > 0 && got == q_ids[j - 1]) return true;
+                if (j + 1 < kDsQMax && q_ids[j + 1] >= 0 && got == q_ids[j + 1]) return true;
+            }
+            return false;
+        }
+    }
+    return got == last;   // u past every cumulative float q: the kernel's own fall back, the last entry
+}
+
+// The stochastic head pick against its own draw, solo and batched: the exported proposal (q_ids, q_p) and the Philox
+// number at (seed, pos + 1 + step_i, kPhiloxDraft) pin the drawn token, so ids[i] must be the draw, not the greedy
+// pick, and the w1 row copied out must be the draw's.
+void test_head_stochastic() {
+    const int64_t V = kVocab;
+    const int R = kDsDrafts, B = 4;
+    const int32_t pos = 100;
+    const uint64_t seed = 424242ull;
+    const auto head = q8_0_rows(V, E, 1.5e-4f, 777u), fold = q8_0_rows(V, kDsRank, 2e-3f, 4242u);
+    const auto fb = randn((size_t) V, 0.5f);
+    uint8_t *d_head = dev(head), *d_fold = dev(fold);
+    float* d_fb = dev(fb);
+    void* d_hsc = zeros<uint8_t>(dspark_screen_bytes(E, V));
+    void* d_fsc = zeros<uint8_t>(dspark_screen_bytes(kDsRank, V));
+    dspark_screen_pack(d_head, E, V, d_hsc, nullptr);
+    dspark_screen_pack(d_fold, kDsRank, V, d_fsc, nullptr);
+    float* d_fbp = zeros<float>((size_t) dspark_screen_rows(V));
+    dspark_screen_order(d_fb, V, d_fbp, nullptr);
+    DsHead h;
+    h.head = d_head; h.fold = d_fold; h.fold_b = d_fb;
+    h.head_sc = d_hsc; h.fold_sc = d_fsc; h.fold_bp = d_fbp;
+    h.n_vocab = V; h.cap = 30.f;
+    std::vector<uint16_t> w1((size_t) V * kDsRank);
+    for (size_t k = 0; k < w1.size(); ++k) w1[k] = (uint16_t) ((k / kDsRank) * 131 + k % kDsRank);
+    uint16_t* d_w1 = dev(w1);
+
+    DsDrawMeta dm_h{};
+    dm_h.pos = pos;
+    dm_h.temperature = 1.0f;
+    dm_h.top_k = 0;
+    dm_h.top_p = 1.0f;
+    dm_h.min_p = 0.0f;
+    dm_h.min_keep = 1;
+    dm_h.seed = seed;
+    DsDrawMeta* d_dm = nullptr;
+    cudaMalloc(&d_dm, sizeof(DsDrawMeta));
+    cudaMemcpy(d_dm, &dm_h, sizeof(DsDrawMeta), cudaMemcpyHostToDevice);
+
+    const size_t hrow = (size_t) E / 32 * 36, lrow = (size_t) kDsRank / 32 * 36;
+    const size_t scr_stride = (dspark_head_scratch_bytes(V) + 255) & ~(size_t) 255;
+
+    // solo: one block of R drafts, each with its own latent
+    {
+        std::vector<uint8_t> hq, lq;
+        for (int i = 0; i < R; ++i) {
+            const auto q = q8_1(randn(E, 5.f));
+            hq.insert(hq.end(), q.begin(), q.end());
+            auto lat = randn(kDsRank, 0.5f);
+            for (auto& v : lat) v = std::tanh(v);
+            const auto ql = q8_1(lat);
+            lq.insert(lq.end(), ql.begin(), ql.end());
+        }
+        uint8_t *d_hq = dev(hq), *d_lq = dev(lq);
+        float* d_approx = zeros<float>((size_t) R * dspark_screen_rows(V));
+        void* scr = zeros<uint8_t>(dspark_head_scratch_bytes(V));
+        int32_t *d_prev = zeros<int32_t>(1), *d_ids = zeros<int32_t>(8);
+        float* d_conf = zeros<float>(8);
+        uint16_t* d_w1r = zeros<uint16_t>(kDsRank);
+        int32_t* d_qids = zeros<int32_t>((size_t) R * kDsQMax);
+        float* d_qp = zeros<float>((size_t) R * kDsQMax);
+        dspark_head_base(h, d_hq, R, d_approx, nullptr);
+        for (int i = 0; i < R; ++i)
+            dspark_head_pick(h, d_hq, d_lq + i * lrow, d_approx, i, scr, d_prev, d_ids, d_conf, d_w1, d_w1r, nullptr,
+                             nullptr, d_dm, d_qids + (size_t) i * kDsQMax, d_qp + (size_t) i * kDsQMax);
+        const auto ids = host(d_ids, R);
+        const auto qids = host(d_qids, (size_t) R * kDsQMax);
+        const auto qp = host(d_qp, (size_t) R * kDsQMax);
+        bool ok = true;
+        int non_greedy = 0;
+        for (int i = 0; i < R; ++i) {
+            ok = ok && draw_matches(ids[(size_t) i], &qids[(size_t) i * kDsQMax], &qp[(size_t) i * kDsQMax], seed, pos, i);
+            non_greedy += ids[(size_t) i] != qids[(size_t) i * kDsQMax];
+        }
+        std::printf("%-34s %d of %d draws differ from the greedy pick\n", "head: stochastic solo draws", non_greedy, R);
+        const bool row_ok = std::memcmp(host(d_w1r, kDsRank).data(), w1.data() + (size_t) ids[R - 1] * kDsRank, kDsRank * 2) == 0;
+        check("head: stochastic solo draw == ids", ok && non_greedy > 0);
+        check("head: stochastic solo w1 row of the last pick", row_ok);
+        cudaFree(d_hq); cudaFree(d_lq); cudaFree(d_approx); cudaFree(scr);
+        cudaFree(d_prev); cudaFree(d_ids); cudaFree(d_conf); cudaFree(d_w1r);
+        cudaFree(d_qids); cudaFree(d_qp);
+    }
+
+    // batched: B slots, one latent per slot, every step of every slot drawn at (seed, pos + 1 + step_i, kPhiloxDraft)
+    {
+        cudaStream_t st = nullptr;
+        cudaStreamCreate(&st);
+        const auto hd = randn((size_t) B * R * E, 2.5f);
+        std::vector<float> lat = randn((size_t) B * kDsRank, 0.5f);
+        for (auto& v : lat) v = std::tanh(v);
+        float *d_hd = dev(hd), *d_lat = dev(lat);
+        const size_t hrow_b = basalt::kernels::native_q8_1_bytes(E, 1);
+        const size_t lrow_b = basalt::kernels::native_q8_1_bytes(kDsRank, 1);
+        uint8_t* b_hq = zeros<uint8_t>((size_t) B * R * hrow_b);
+        uint8_t* b_lq = zeros<uint8_t>((size_t) B * lrow_b);
+        basalt::kernels::native_quantize_q8_1(d_hd, b_hq, E, B * R, st);
+        basalt::kernels::native_quantize_q8_1(d_lat, b_lq, kDsRank, B, st);
+        float* b_approx = zeros<float>((size_t) B * R * dspark_screen_rows(V));
+        void* b_cols = zeros<uint8_t>(dspark_head_base_cols_bytes(B * R));
+        void* b_lc = zeros<uint8_t>(dspark_head_step_cols_bytes(B));
+        void* b_scr = zeros<uint8_t>((size_t) B * scr_stride);
+        int32_t *b_prev = zeros<int32_t>(B), *b_ids = zeros<int32_t>((size_t) B * 8);
+        float* b_conf = zeros<float>((size_t) B * 8);
+        uint16_t* b_w1r = zeros<uint16_t>((size_t) B * kDsRank);
+        std::vector<DsDrawMeta> dm_all((size_t) B, dm_h);
+        DsDrawMeta* d_dm_all = nullptr;
+        cudaMalloc(&d_dm_all, (size_t) B * sizeof(DsDrawMeta));
+        cudaMemcpy(d_dm_all, dm_all.data(), (size_t) B * sizeof(DsDrawMeta), cudaMemcpyHostToDevice);
+        int32_t* d_qids = zeros<int32_t>((size_t) B * R * kDsQMax);
+        float* d_qp = zeros<float>((size_t) B * R * kDsQMax);
+        dspark_head_base_batch(h, b_hq, B, R, b_cols, b_approx, st);
+        for (int i = 0; i < R; ++i)
+            dspark_head_pick_batch(h, b_hq, b_lq, b_approx, i, R, B, b_lc, b_scr, scr_stride, b_prev, b_ids, b_conf, d_w1,
+                                   b_w1r, st, nullptr, d_dm_all, d_qids, d_qp);
+        cudaStreamSynchronize(st);
+        const auto ids = host(b_ids, (size_t) B * 8);
+        const auto qids = host(d_qids, (size_t) B * R * kDsQMax);
+        const auto qp = host(d_qp, (size_t) B * R * kDsQMax);
+        bool ok = true;
+        int non_greedy = 0;
+        for (int b = 0; b < B; ++b) {
+            for (int i = 0; i < R; ++i) {
+                const size_t row = ((size_t) b * R + i) * kDsQMax;
+                ok = ok && draw_matches(ids[(size_t) b * 8 + i], &qids[row], &qp[row], seed, pos, i);
+                non_greedy += ids[(size_t) b * 8 + i] != qids[row];
+            }
+        }
+        std::printf("%-34s %d of %d draws differ from the greedy pick\n", "head batch: stochastic draws", non_greedy, B * R);
+        const auto w1rows = host(b_w1r, (size_t) B * kDsRank);
+        bool row_ok = true;
+        for (int b = 0; b < B; ++b)
+            row_ok = row_ok && std::memcmp(&w1rows[(size_t) b * kDsRank],
+                                           w1.data() + (size_t) ids[(size_t) b * 8 + R - 1] * kDsRank, kDsRank * 2) == 0;
+        check("head batch: stochastic draw == ids", ok && non_greedy > 0);
+        check("head batch: stochastic w1 row of the last pick", row_ok);
+        cudaFree(d_hd); cudaFree(d_lat); cudaFree(b_hq); cudaFree(b_lq); cudaFree(b_approx); cudaFree(b_cols);
+        cudaFree(b_lc); cudaFree(b_scr); cudaFree(b_prev); cudaFree(b_ids); cudaFree(b_conf); cudaFree(b_w1r);
+        cudaFree(d_dm_all); cudaFree(d_qids); cudaFree(d_qp);
+        cudaStreamDestroy(st);
+    }
+    cudaFree(d_dm);
+    cudaFree(d_head); cudaFree(d_fold); cudaFree(d_fb); cudaFree(d_hsc); cudaFree(d_fsc); cudaFree(d_fbp); cudaFree(d_w1);
+}
+
 }  // namespace inkling2_dspark_parity_detail

@@ -455,6 +455,7 @@ int main() {
     test_head_batch();
     test_combine_h();
     test_head_base_batch();
+    test_head_stochastic();
     test_kv_int8();
     std::printf("inkling2_dspark_parity: %d failures\n", failures);
     return failures ? 1 : 0;

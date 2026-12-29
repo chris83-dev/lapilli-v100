@@ -147,6 +147,7 @@ inline std::vector<uint8_t> q8_0_rows(int64_t rows, int n, float scale, uint32_t
 void test_head();
 void test_head_batch();
 void test_head_base_batch();
+void test_head_stochastic();
 
 }  // namespace inkling2_dspark_parity_detail
 

@@ -89,11 +89,15 @@ class ServiceLoad:
         ctl = None if ctl_held or self.loaded() else getattr(self.engine, "ctl", None)
         mine = ctl is not None and ctl.acquire(timeout=self.START_CTL_S)
         try:
+            if ctl is not None and not mine and (self.loaded() or getattr(self.engine, "asleep", False) is True):
+                # the control lines stayed held past START_CTL_S while the engine is alive or asleep: whoever holds them
+                # is not draining a dead process, so loading without them would race their work. Refuse, as a start
+                # whose engine is stuck, rather than run _ensure_loaded() unlocked
+                raise EngineStuck("the engine's control lines stayed held past START_CTL_S seconds and the engine is alive or "
+                                  "asleep: refusing to load without them")
             self._ensure_loaded()
             if self.on_loaded is not None:
                 self.on_loaded()
-            # A cold load can outlast the idle timeout. Refresh it before releasing the fifo.
-            self.last_request_at = time.time()
             # A cold load can outlast the idle timeout. Refresh it before releasing the fifo.
             self.last_request_at = time.time()
         except (EngineDied, EngineStuck, GpuBusy) as e:

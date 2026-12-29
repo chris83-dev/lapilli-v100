@@ -122,6 +122,7 @@ bool Verifier::dm_sync(std::string& err) {
         const int32_t* src = d->shadow1.data() + a;
         if (pin) { std::memcpy(pin_res1 + a, src, (b - a) * 4); src = pin_res1 + a; }
         if (copy_small(d->res1 + a, src, (b - a) * 4, cs_) != cudaSuccess) {
+            mirror_unknown(d->shadow1);
             err = "verify: device-planned MoE peer residency upload";
             return false;
         }
@@ -135,6 +136,7 @@ bool Verifier::dm_sync(std::string& err) {
             if (!pin) { pv.resize(b - a); p = pv.data(); }
             for (size_t i = a; i < b; ++i) p[i - a] = addr(i);
             if (cudaMemcpyAsync(d->ptab + a, p, (b - a) * 8, cudaMemcpyHostToDevice, d->ps) != cudaSuccess) {
+                mirror_unknown(d->shadow1);
                 err = "verify: device-planned MoE peer table upload";
                 return false;
             }
@@ -150,6 +152,7 @@ bool Verifier::dm_sync(std::string& err) {
                     tp.val[j] = addr(ch[k + (size_t) j]);
                 }
                 if (!basalt::kernels::dec_moe_table_put(tp, d->ps)) {
+                    mirror_unknown(d->shadow1);
                     err = "verify: device-planned MoE peer table update";
                     return false;
                 }
@@ -168,6 +171,7 @@ bool Verifier::dm_sync(std::string& err) {
         b = (size_t) ch.back() + 1;
         std::memcpy(x.shadow.data() + a, now + a, (b - a) * 4);
         if (copy_small(x.res + a, x.shadow.data() + a, (b - a) * 4, cs_) != cudaSuccess) {
+            mirror_unknown(x.shadow);
             err = "verify: device-planned MoE residency upload of a further peer";
             return false;
         }
@@ -179,6 +183,7 @@ bool Verifier::dm_sync(std::string& err) {
             std::vector<unsigned long long> pv(b - a);
             for (size_t i = a; i < b; ++i) pv[i - a] = addr(i);
             if (cudaMemcpyAsync(x.ptab + a, pv.data(), (b - a) * 8, cudaMemcpyHostToDevice, x.ps) != cudaSuccess) {
+                mirror_unknown(x.shadow);
                 err = "verify: device-planned MoE table upload of a further peer";
                 return false;
             }
@@ -193,6 +198,7 @@ bool Verifier::dm_sync(std::string& err) {
                 tp.val[j] = addr(ch[k + (size_t) j]);
             }
             if (!basalt::kernels::dec_moe_table_put(tp, x.ps)) {
+                mirror_unknown(x.shadow);
                 err = "verify: device-planned MoE table update of a further peer";
                 return false;
             }

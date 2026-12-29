@@ -62,6 +62,21 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
                          const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
                          int64_t active_blocks);
 
+/// Opt-in SM70 A3B prompt scorer. Pack completed keys and queries once per chunk in attention workspace.
+/// Scores are for qsa_block_topk only: blocks near the cutoff are recomputed with FP32 warp arithmetic,
+/// others keep approximate scores. `steps` and `scores` start at the batch; `start` indexes the packed chunk.
+/// Preparation returns false without launching when the geometry, device or workspace is unsuitable.
+struct QsaVoltaScores {
+    const float *pooled, *q;
+    void* scratch;
+    int keys, queries;
+    int64_t pooled_stride;   ///< floats between pooled key rows
+};
+bool qsa_volta_prepare(QsaVoltaScores& plan, const float* pooled, int64_t pooled_stride, const float* q, int64_t keys,
+                       int64_t queries, const QsaShapes& s, void* scratch, uint64_t bytes, void* stream);
+void qsa_volta_scores(const QsaVoltaScores& plan, const float* dead, const int32_t* steps, int start, int count,
+                      int64_t stride, int64_t active, float* scores, void* stream);
+
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream,

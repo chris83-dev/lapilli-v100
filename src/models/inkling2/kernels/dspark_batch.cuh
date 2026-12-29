@@ -560,7 +560,9 @@ __global__ void __launch_bounds__(512) head_final_batch_kernel(DsHead h, const Q
     __syncthreads();
     pick_or_draw_block(f, n, n_tiles, part, step_i, dm_b, prev_b, conf_b + step_i, qi_b, qp_b);
     __syncthreads();
-    const int pick = *prev_b;
+    // (Lapilli) the pick from the block's shared state, as head_final_kernel does, not from *prev_b: only thread 0
+    // writes *prev_b, and through the __restrict__ pointer nvcc loads it for the other threads before the barrier.
+    const int pick = f.cnt < 0x7fffffff ? f.cnt : 0;
     if (tid == 0) ids_b[step_i] = pick;
     if (warp == 0) reinterpret_cast<uint4*>(w1_b)[lane] = reinterpret_cast<const uint4*>(w1 + (int64_t) pick * kDsRank)[lane];
 }

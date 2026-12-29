@@ -52,6 +52,15 @@ class WakeSentinelGuardTest(unittest.TestCase):
         self.assertEqual(eng.sent, ["LORA LOAD 1 0 a.gguf", "LORA DROP 1"])
         self.assertTrue(eng.lines.empty())
 
+    def test_a_lora_command_with_a_line_break_is_refused_before_writing(self):
+        """A path of a `--lora` file can hold a newline; sent as it stands, `_send` writes the LORA command and the
+        second line (QUIT, another command) to the engine's stdin. The guard fires before any write."""
+        eng = self._engine(["LORA 1 rank=16"])
+        for bad in ("LORA LOAD 1 0 a.gguf\nQUIT", "LORA LOAD 1 0 a\r.gguf", "LORA DROP 1\0"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "CR, LF or NUL"):
+                eng.lora(bad, 5.0)
+        self.assertEqual(eng.sent, [])
+
     def test_the_detach_race_leaves_the_stray_the_guard_exists_for(self):
         """Reproduces the detach-race interleaving deterministically: set() copies the callback list under the
         lock, the consumer returns and detaches before the copy invokes, and the fire lands post-detach."""

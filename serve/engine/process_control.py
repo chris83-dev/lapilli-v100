@@ -317,6 +317,8 @@ class EngineControl:
         """(Lapilli) `LORA LOAD <n> <text_only 0|1> <path>` or `LORA DROP <n>` (src/program/serve/lora_book.hpp): the reply's
         words, {"number": n, "rank": ..., "note": ...}. Caller holds the service FIFO and the control lines, and no request
         runs. ValueError carries the engine's refusal."""
+        if "\r" in command or "\n" in command or "\0" in command:
+            raise ValueError("the LORA command cannot contain CR, LF or NUL")
         if not self.alive():
             raise EngineDied("the engine is not running")
         try:

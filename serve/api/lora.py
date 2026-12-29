@@ -467,6 +467,8 @@ class Adapters:
             raise LoraError("lora: this model has no adapters folder")
         if not isinstance(rel, str) or not rel.strip():
             raise LoraError(f"lora: lora_path: the name of a file or folder in {self.folder}")
+        if "\r" in rel or "\n" in rel or "\0" in rel:
+            raise LoraError("lora: lora_path cannot contain CR, LF or NUL")
         pure = PurePath(rel.replace("\\", "/"))
         if pure.is_absolute() or rel.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", rel) or ".." in pure.parts:
             raise LoraError(f"lora: {rel} is not inside the adapters folder {self.folder}")

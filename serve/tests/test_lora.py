@@ -160,6 +160,10 @@ class Mixes(unittest.TestCase):
             with self.assertRaises(LoraError) as e:
                 s.api_path("missing.gguf")
             self.assertEqual(e.exception.status, 404)
+            (folder / "a\ngguf").write_bytes(b"GGUF")      # a name the engine's line would split: refused even though it exists
+            for bad in ("a\ngguf", "a\rgguf", "a\r\ngguf", "a\0gguf"):
+                with self.subTest(bad=bad), self.assertRaisesRegex(LoraError, "CR, LF or NUL"):
+                    s.api_path(bad)
             with self.assertRaisesRegex(LoraError, "no adapters folder"):
                 Adapters([]).api_path("a.gguf")
 

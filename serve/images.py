@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import itertools
 import json
 import os
@@ -713,12 +714,15 @@ class Images:
         if p is None or p.poll() is not None:
             self.server_state = "stopped"
             return
-        p.terminate()
-        try:
-            p.wait(timeout=30)
-        except Exception:
-            p.kill()
-            p.wait(timeout=10)
+        with contextlib.suppress(Exception):
+            p.terminate()
+            try:
+                p.wait(timeout=30)
+            except Exception:
+                p.kill()
+                p.wait(timeout=10)
+        # `stopped` in every case, even when the waits failed: the state must not claim the server is up when
+        # its process may be gone. self.proc stays set: _alive() and the callers read poll() on it.
         self.server_state = "stopped"
         print("[server] image server stopped: its card is free", flush=True)
 

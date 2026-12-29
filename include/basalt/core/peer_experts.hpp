@@ -234,6 +234,7 @@ public:
     double ms_wait = 0;                               ///< host time spent in finish() waiting for the peer
 
 private:
+    friend struct TierLandTestAccess;
     int device_ = -1;
     int64_t n_layers_ = 0, n_expert_ = 0;
     ExpertCache cache_;

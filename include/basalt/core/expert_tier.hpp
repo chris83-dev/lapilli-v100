@@ -520,6 +520,7 @@ public:
     void release_peer_reduce();
 
 private:
+    friend struct TierLandTestAccess;
     bool plan_ext(std::string& err);
     bool reopen_base(int64_t n, std::string& err);
     /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.

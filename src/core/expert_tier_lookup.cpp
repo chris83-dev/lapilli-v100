@@ -64,8 +64,13 @@ void ExpertTier::land(int layer) {
             pending_[keep++] = p;
             continue;
         }
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
+        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess) {
+            // the copy may not have landed: do not apply it, and do not free the home's RAM place or the slot
+            tier_failed_ = true;
             basalt::log::error(s_.area.c_str(), "tier land layer %d sync: %s", layer, cudaGetErrorString(ce));
+            pending_.erase(pending_.begin() + (ptrdiff_t) keep, pending_.begin() + (ptrdiff_t) i);
+            return;
+        }
         apply(p);
     }
     pending_.resize(keep);
@@ -78,7 +83,11 @@ void ExpertTier::land(int layer) {
             peer_moves_[keep++] = m;
             continue;
         }
-        peers_[(size_t) m.card]->read_until(m.in_mark, err);
+        if (!peers_[(size_t) m.card]->read_until(m.in_mark, err)) {
+            tier_failed_ = true;
+            peer_moves_.erase(peer_moves_.begin() + (ptrdiff_t) keep, peer_moves_.begin() + (ptrdiff_t) i);
+            return;
+        }
         apply(m);
     }
     peer_moves_.resize(keep);
@@ -86,17 +95,26 @@ void ExpertTier::land(int layer) {
 
 void ExpertTier::land_all() {
     finish_bulk();
+    if (tier_failed_) return;
     issue(-1, kAllPieces);
     for (const Pending& p : pending_) {
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
+        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess) {
+            tier_failed_ = true;
             basalt::log::error(s_.area.c_str(), "tier land_all layer %d sync: %s", p.layer, cudaGetErrorString(ce));
+            return;
+        }
         apply(p);
     }
     pending_.clear();
     claims_ = 0;
     if (peer_moves_.empty()) return;
     std::string err;
-    for (const auto& p : peers_) p->read_wait(err);
+    for (const auto& p : peers_) {
+        if (!p->read_wait(err)) {   // a peer's reads may not have landed: do not apply its moves
+            tier_failed_ = true;
+            return;
+        }
+    }
     for (const PeerMove& m : peer_moves_) apply(m);
     peer_moves_.clear();
 }

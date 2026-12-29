@@ -423,6 +423,44 @@ class OverHttp(unittest.TestCase):
                 head = s.recv(4096)
             self.assertTrue(head.startswith(b"HTTP/1.0 413"), (path, head[:80]))
 
+    def test_lapilli_routes_check_csrf_before_reading_body_and_cap_size(self):
+        # (Lapilli) the console's own pages, exact paths and prefix families alike, are own-page and JSON
+        # only before the body is read and under the control body cap, as the control routes above
+        self.start()
+        exact = ("/api/models/install", "/api/models/install/cancel", "/api/models/install/clear", "/api/models/remove",
+                 "/api/update-check", "/api/voice", "/api/voice/sample", "/api/voice/install", "/api/voice/install/cancel",
+                 "/api/voice/remove", "/api/voice/people", "/api/voice/people/sound", "/api/voice/people/remove",
+                 "/api/images/install", "/api/images/install/cancel", "/api/images/jobs", "/api/images/jobs/abc-123/cancel",
+                 "/api/engine-settings")
+        prefix = ("/api/galerie/list", "/api/galerie/fichier", "/api/galerie/bogus",
+                  "/api/conversations/list", "/api/conversations/put", "/api/conversations/bogus")
+        for path in exact + prefix:
+            # non-JSON form POST must get 415 (not 400 from JSON parse)
+            self.assertEqual(self.req("POST", path, b"a=1",
+                                      {"Content-Type": "application/x-www-form-urlencoded"})[0], 415, path)
+            # foreign Origin with huge Content-Length is rejected before reading the body
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                s.sendall((f"POST {path} HTTP/1.0\r\nHost: 127.0.0.1:{self.port}\r\n"
+                           f"Content-Type: application/json\r\nOrigin: http://evil.example.com\r\n"
+                           f"Content-Length: 100000000\r\n\r\n").encode())
+                head = s.recv(4096)
+            self.assertTrue(head.startswith(b"HTTP/1.0 403"), (path, head[:80]))
+            # oversized control body gets 413
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                s.sendall((f"POST {path} HTTP/1.0\r\nHost: 127.0.0.1:{self.port}\r\n"
+                           f"Content-Type: application/json\r\n"
+                           f"Content-Length: {CONTROL_BODY_MAX + 1}\r\n\r\n").encode())
+                head = s.recv(4096)
+            self.assertTrue(head.startswith(b"HTTP/1.0 413"), (path, head[:80]))
+        # /api/voice/talk is handled upstream, not by the JSON gate: a foreign, non-JSON request reaches
+        # _voice_talk (404 on this server, which has no voice), never 403/415 from the own-page gate
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall((f"POST /api/voice/talk HTTP/1.0\r\nHost: 127.0.0.1:{self.port}\r\n"
+                       f"Content-Type: text/plain\r\nOrigin: http://evil.example.com\r\n"
+                       f"Content-Length: 100000000\r\n\r\n").encode())
+            head = s.recv(4096)
+        self.assertTrue(head.startswith(b"HTTP/1.0 404"), head[:80])
+
     def test_html_pages_name_who_may_frame_them(self):
         # a foreign site must not frame the page (its buttons load, unload and reset the server); the server's own
         # origin, local apps and the --trusted-origin pages may

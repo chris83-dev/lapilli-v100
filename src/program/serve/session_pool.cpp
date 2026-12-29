@@ -327,12 +327,13 @@ bool SessionRuntime::release_partials(int b) {
 /// beside one's write failed (pool_park). `force_yield`: a preempted slot resumes (it needs the cells, not the experts'
 /// room): if the pool already backs it no idle conversation moves; otherwise eligible idle conversations leave one at a
 /// time, stopping as soon as the back fits, before the short path offers every idle conversation.
-basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool force_yield) {
+basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool force_yield, bool admit) {
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
+    const auto back = [&] { return admit ? s.kv_admit(positions) : s.kv_back(positions); };
     bool failed = false;
     basalt::model::Result r;
     if (force_yield) {
-        r = s.kv_back(positions);
+        r = back();
         if (r.status != basalt::model::Status::Refused) return r;
         const double now = busy_now();
         int parked = 0;
@@ -343,7 +344,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
             if (pool_park(it.second, true, &beside_failed)) ++parked;
             failed = beside_failed;
             if (failed) return {basalt::model::Status::Error, kBesideFailed};
-            r = s.kv_back(positions);
+            r = back();
             if (r.status != basalt::model::Status::Refused) {
                 if (r.ok() && parked > 0) s.kv_room_take();
                 if (parked > 0)
@@ -358,12 +359,12 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
     } else {
         const bool yielded = pool_yield(b, positions, solo, failed);
         if (failed) return {basalt::model::Status::Error, kBesideFailed};
-        r = s.kv_back(positions);
+        r = back();
         if (r.ok() && yielded) s.kv_room_take();
         if (r.status != basalt::model::Status::Refused) return r;
     }
     if (pool_trim_partials(b)) {
-        r = s.kv_back(positions);
+        r = back();
         if (r.status != basalt::model::Status::Refused) return r;
     }
     bool noted = false;
@@ -377,7 +378,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         bool beside_failed = false;
         pool_park(idle.second, false, &beside_failed);
         if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
-        r = s.kv_back(positions);
+        r = back();
         if (r.status != basalt::model::Status::Refused) {
             if (r.ok()) s.kv_room_take();
             return r;
@@ -390,7 +391,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
     const bool may_wait = (size_t) b < bs.size() && !bs[(size_t) b].active && std::any_of(bs.begin(), bs.end(), runs);
     for (const int paused : pool_paused(b)) {
         if (!pool_park(paused, may_wait)) continue;
-        r = s.kv_back(positions);
+        r = back();
         if (r.status != basalt::model::Status::Refused) return r;
     }
     return r;
@@ -400,11 +401,11 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
 /// is left to take, but not before it asked preempt_for: one starved slot must not park every longer admission in BWAIT.
 /// With no slot running, whose end would give room back, the reads that gave way (to this very request, it may be) leave
 /// VRAM like idle conversations: waiting for one could have two of them wait for each other.
-basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions) {
+basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions, bool admit) {
     basalt::model::Result r{basalt::model::Status::Refused, "running slots wait for room"};
-    if (pool_waiting() == 0) r = pool_back(b, positions, b != 0);
+    if (pool_waiting() == 0) r = pool_back(b, positions, b != 0, false, admit);
     if (r.status == basalt::model::Status::Refused) r = preempt_for(b, positions, r);
-    if (r.status == basalt::model::Status::Refused && !batch_running() && release_partials(b)) r = pool_back(b, positions, b != 0);
+    if (r.status == basalt::model::Status::Refused && !batch_running() && release_partials(b)) r = pool_back(b, positions, b != 0, false, admit);
     return r;
 }
 

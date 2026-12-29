@@ -5,8 +5,10 @@
 
 Uses synthetic in-vocabulary token ids and an explicit turn marker to put a root checkpoint before a long
 private turn. STOP follows progress inside that turn. The retry must reuse the root, finish the unread tail,
-and leave the other slot's unrelated conversation reusable. A batch admission's read (BGEN) stopped the same way keeps
-its root in its slot as well, as a conversation the slot holds (#1572). Requires a GPU; no HTTP server is involved.
+and leave the other slot's unrelated conversation reusable. A first prompt on an engine with nothing cached backs its KV
+a step at a time as it reads: it is stopped deep, past the first step, and the retry must reuse the root as well. A batch
+admission's read (BGEN) stopped the same way keeps its root in its slot as well, as a conversation the slot holds (#1572).
+Requires a GPU; no HTTP server is involved.
 """
 from __future__ import annotations
 
@@ -62,6 +64,11 @@ def main() -> int:
                       "--turn-token", "9", "--prompt-cache-root", "2048",
                       "--max-context", str(len(prompt) + 4096), *extra], Path(tmp) / "engine.log")
         try:
+            # All slots are empty: cross the cold KV backing steps with an unread tail left
+            generate(eng, 0, prompt, cancel_after=3 * len(prompt) // 4)
+            reused, _ = generate(eng, 0, prompt)
+            if reused != root:
+                raise RuntimeError(f"cold cancelled slot reused {reused} tokens; expected its {root}-token root")
             generate(eng, 0, sibling)
             generate(eng, 1, prompt, cancel_after=root)
             # An immediate retry resumes a completed part, never the partially read private turn.

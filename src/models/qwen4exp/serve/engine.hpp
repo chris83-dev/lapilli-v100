@@ -682,6 +682,8 @@ private:
     bool pipe_experts_home();
     int resident_peers_side(const KvSide& sd, const basalt::core::SessionState& self);
     int peers_with_cells(const KvSide& sd, const basalt::core::SessionState& self);
+    /// the slots side sd's cache keeps for a fit of s backing `new_cells` more cells
+    int64_t kv_admission_floor(const KvSide& sd, const basalt::core::SessionState& s, int64_t new_cells);
     bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     bool cache_regrow_side(const KvSide& sd, std::string& e);
@@ -782,6 +784,9 @@ private:
     bool cards_idle(const char* what, std::string& e);
     bool zero_slot(int b, std::string& e);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
+    /// Whether a cold read backs slot b's KV for `positions` positions in steps (Session::kv_admit): some side's cache gives room
+    /// for it, and every side can hold the whole with its cache above the floor, as the room is read now.
+    bool kv_can_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
     bool trims_due() const;
     void trims_due_apply();

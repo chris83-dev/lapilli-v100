@@ -288,10 +288,8 @@ model's experts or caches.
   chat's window can run beside the other chain's. A single chat runs as before. The pipeline is on by rule, with no flag. It
   starts only when every expert of both cards fits in VRAM with its reserve. If they do not fit, the start log says
   `pipe batch: off: experts would leave VRAM`, and the split runs as before. A new chat's prompt read drains the pipeline first.
-  With `--vision cpu`, text batches can use the pipeline. It pauses while any slot holds pictures.
-  With the in-engine image encoder or in reproducible mode the second chain is not built.
-  (Lapilli) `basalt serve` starts with that encoder (`--vision dynamic`) when the pack has one: give `--vision off` or `cpu` for the
-  second chain. It has not been measured on V100s.
+  The pipeline supports pictures with the in-engine image encoder; a new prompt read drains it first.
+  In reproducible mode the second chain is not built. It has not been measured on V100s.
   The batch line reports it: `pipelined N (chain A a, chain B b)` counts the windows run
   through the pipeline, and `drains D (K for upkeep)` counts the drains, K of them from upkeep, which runs every 256 jobs.
   (Lapilli) Basalt's measurements, on Blackwell. Measured on Qwen4-35B-A3B only, on two 16 GB cards: the batch identity check gave identical tokens at 2 and 4 slots. When the KV needs room for an expert slot, the second chain gives its VRAM back, and the pipeline stays off until a restart (the log line `pipe batch: off: chain B gave its VRAM to the KV` reports it).

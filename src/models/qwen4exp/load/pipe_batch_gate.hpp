@@ -23,7 +23,6 @@ inline const char* pipe_batch_off_reason(const PipeBatchStart& s) {
     if (!s.drafter) return "no MTP or DFlash 2 drafter";
     if (s.dmtp) return "--dmtp";
     if (s.reproducible) return "--reproducible";
-    if (s.vision_in_engine) return "--vision loads the image encoder (the image positions reach one chain)";
     if (!s.kv_batch_kernels) return "this --kv has no batch kernels";
     return nullptr;
 }

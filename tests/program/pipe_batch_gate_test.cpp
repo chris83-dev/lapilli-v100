@@ -22,15 +22,10 @@ int main() {
     // two cards, two slots, a drafter: the chain is wanted and there is nothing to report
     CHECK(pipe_batch_wanted(base()));
     CHECK(pipe_batch_off_reason(base()) == nullptr);
-    // --vision (the server's `vision: dynamic`) keeps it off and the start names the flag
+    // An in-engine encoder does not prevent the second chain.
     {
         PipeBatchStart s = base();
         s.vision_in_engine = true;
-        CHECK(!pipe_batch_wanted(s));
-        const char* why = pipe_batch_off_reason(s);
-        CHECK(why != nullptr && std::strstr(why, "--vision") != nullptr);
-        // --vision cpu handles pictures outside the engine. Text windows can still use both chains.
-        s.vision_in_engine = false;
         CHECK(pipe_batch_wanted(s) && pipe_batch_off_reason(s) == nullptr);
     }
     // every other condition has its own reason

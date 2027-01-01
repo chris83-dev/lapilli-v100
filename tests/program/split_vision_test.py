@@ -143,11 +143,6 @@ def cmd(args, extra: list[str]) -> list[str]:
             "--prompt-cache", "1", "--vision", *extra]
 
 
-def self_pad(eng: Engine) -> int:
-    """The image pad token's id, read from the pack's vocabulary (the engine's own token names)."""
-    return eng.tok.ids[IMAGE_PAD]
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("engine")
@@ -184,9 +179,8 @@ def main() -> int:
             print(f"text after ENC: {answer!r} reused={reused}")
 
             # the picture's rows through the split prompt path: the pads at the vision markers get its rows
-            pad = self_pad(eng)
-            pads = ",".join([str(pad)] * n)
-            prompt = f"{VISION_START}{pads}{VISION_END}\nDescribe the colour in one word."
+            # (Lapilli) the pad's own text, which geni's tokenizer turns into n pads: its ids written out were read as digits, and refused
+            prompt = f"{VISION_START}{IMAGE_PAD * n}{VISION_END}\nDescribe the colour in one word."
             media = eng.geni(prompt, emb, 24)
             caption = eng.text(media)
             if not caption:

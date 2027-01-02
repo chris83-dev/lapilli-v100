@@ -33,6 +33,7 @@ sys.path.insert(0, str(HERE.parent))
 import checkpoint as C  # noqa: E402
 import checkpoint_qwen35 as Q  # noqa: E402
 import model_sections as S  # noqa: E402
+from pack_vision import rewritten_projector  # noqa: E402
 from arch.hy4flash import ENGRAM_LAYERS, ENGRAM_SECTION, ENGRAM_TENSOR, F8_E4M3_RAW, Hy4Flash, P  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, Stream  # noqa: E402
 from gguf_reader import TensorInfo  # noqa: E402
@@ -476,6 +477,7 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
             head = f.read(1 << 20)
         if head[:4] != b"GGUF" or ARCH.projector_type.encode() not in head:
             raise SystemExit(f"convert: {mmproj} is not a {ARCH.projector_type} projector GGUF")
+    projector = rewritten_projector(mmproj) if mmproj is not None else None
     dfly_meta = dfly_record(dfly, hf_meta["hf_config"]) if dfly is not None else None
     name = a.name or f"{family} {variant}" + (" Q6K" if q6k else "")
     print(f"routed experts: {plan.expert_variant}" +
@@ -520,8 +522,11 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
                       flush=True)
             vision = None
             if mmproj is not None:
-                job.file("vision/mmproj", mmproj)
-                vision = {"mmproj": "vision/mmproj", "mmproj_bytes": mmproj.stat().st_size, "extra": []}
+                if projector is not None:
+                    job.bytes("vision/mmproj", projector)
+                else:
+                    job.file("vision/mmproj", mmproj)
+                vision = {"mmproj": "vision/mmproj", "mmproj_bytes": dict(job.rows)["vision/mmproj"], "extra": []}
             if dfly is not None:
                 job.file(DFLY, dfly)
             kv = dict(kv)

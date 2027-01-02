@@ -1,4 +1,7 @@
+import contextlib
+import io
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -138,7 +141,77 @@ def _projector(path, tensors, projector="qwen4vl", file_type=None):
     w.write(path)
 
 
+def f16_projector(path, projector, matrices, vectors=()):
+    """(Lapilli) A projector as llama.cpp's F16 files are: `matrices` in F16, `vectors` in F32. Returns the values of each."""
+    import numpy as np
+    rng = np.random.default_rng(7)
+    values = {n: rng.standard_normal(12).astype("<f2") for n in matrices} | {n: rng.standard_normal(3).astype("<f4") for n in vectors}
+    _projector(path, [(n, [4, 3] if n in matrices else [3], "F16" if n in matrices else "F32", v.tobytes()) for n, v in values.items()],
+               projector, file_type=1)
+    return {n: v.astype(np.float32) for n, v in values.items()}
+
+
+def check_projector(test, data, values, bf16):
+    """(Lapilli) `data`, a pack's projector, holds `values`: the tensors `bf16` rounded to BF16 as ggml does, the others exact in F32."""
+    import ggufq
+    import numpy as np
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "held.gguf"
+        path.write_bytes(data)
+        g = GGUFFile(path)
+    test.assertEqual({t.name: t.type_name for t in g.tensors}, {n: "BF16" if n in bf16 else "F32" for n in values})
+    for t in g.tensors:
+        at, v = g.data_start + t.offset, values[t.name]
+        want = ggufq.quantize(v, ggufq.GGMLQuantizationType.BF16) if t.name in bf16 else v
+        test.assertEqual(data[at:at + t.expected_bytes()], want.tobytes(), t.name)
+        test.assertEqual(t.shape, [4, 3] if np.size(v) == 12 else [3], t.name)
+
+
+def asked(path, function=""):
+    """(Lapilli) {tensor: type} of what an encoder's loader asks a projector for, read from its source (block tensors as block 3)."""
+    text = re.sub(r"//[^\n]*", "", (Path(__file__).resolve().parents[2] / path).read_text(encoding="utf-8"))
+    if function:
+        text = re.search(r"^(inline )?bool " + re.escape(function) + r"\(.*?^\}", text, re.S | re.M)[0]
+    out = {}
+    for call, before, name in re.findall(r'\b(f32|b16|bf)\(([^;"]*)"([^"]+)"', text):
+        block = "v.blk.3." if re.search(r"\bp \+", before) else ""
+        for part in ("attn_q", "attn_k", "attn_v") if "qkv[i]" in before else ("",):
+            out[block + part + name] = "F32" if call == "f32" else "BF16"
+    return out | {name: {"0": "F32", "30": "BF16"}[ty] for name, ty in re.findall(r'\bneed\("([^"]+)", (\d+),', text)}
+
+
 class ProjectorTypes(unittest.TestCase):
+    def test_the_types_are_those_each_encoder_asks_for(self):      # (Lapilli)
+        stage, cpu = "src/vision/encoder_stage.cuh", "src/vision/encoder_cpu.cpp"
+        shared = [asked(stage, "CudaEncoder::Impl::stage"), asked(cpu, "CpuEncoder::init")]
+        qwen = [{n: ty for n, ty in t.items() if n != "mm.pre_norm.weight"} for t in shared]      # Hy4's branch of the same functions
+        merge = asked("src/vision/hy4_weights.hpp")
+        self.assertEqual(merge, {"mm.0.weight": "F32", "mm.2.weight": "F32"})
+        for projector, towers, some in (
+                ("qwen3vl_merger", qwen, {"mm.2.weight", "v.blk.3.attn_qkv.weight"}),      # Qwen4's
+                ("hy_v4_flash", [t | merge for t in shared], {"mm.2.weight", "v.blk.3.attn_k.weight"}),
+                ("inkling2v", [asked(stage, "CudaEncoder::Impl::stage_cls"), asked(cpu, "CpuEncoder::init_cls")], {"v.blk.3.attn_v.weight"}),
+                ("gemma4v", [asked(stage, "CudaEncoder::Impl::stage_pool")], {"mm.input_projection.weight", "v.blk.3.ffn_gate.weight"}),
+                ("deepseek41v", [asked("src/models/deepseek41/vision/encoder.cu")], {"mm.1.weight", "v.blk.3.ffn_gate.weight"})):
+            for tower in towers:
+                self.assertLessEqual(some | {"v.patch_embd.weight", "v.blk.3.ln1.weight", "v.blk.3.ffn_down.weight"}, tower.keys(), projector)
+                self.assertEqual({n: pack_vision.projector_target_type(n, projector) for n in tower}, tower, projector)
+
+    def test_a_cut_projector_is_refused_not_rewritten(self):      # (Lapilli) rewritten, it would look whole
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "mmproj-F16.gguf"
+            f16_projector(src, "deepseek41v", ["mm.1.weight", "mm.2.weight"])
+            whole, out = src.read_bytes(), io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertIsNotNone(pack_vision.rewritten_projector(src))
+                self.assertEqual(out.getvalue(), "note: the F16 tensors of mmproj-F16.gguf are written as BF16 and F32, "
+                                                 "the types the image encoder reads\n")
+                src.write_bytes(whole[:-16])      # the last tensor's 24 bytes, then 8 of padding
+                with self.assertRaisesRegex(SystemExit, r"^convert: .*mmproj-F16.gguf: the file ends before the data of mm.2.weight"):
+                    pack_vision.rewritten_projector(src)
+                src.write_bytes(whole[:60])       # a cut header: left to the engine, which says what it is
+                self.assertIsNone(pack_vision.rewritten_projector(src))
+
     def test_target_types(self):
         t = pack_vision.projector_target_type
         self.assertEqual(t("mm.0.weight", "qwen4vl"), "BF16")

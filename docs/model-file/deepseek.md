@@ -7,9 +7,10 @@
   Q6_K rows of 210, MXFP4 rows of 136 in the NVFP4 pack, or MXFP8 rows of 264: type 43, one E8M0 scale then 32 E4M3
   codes per 32 values), 2 MiB aligned.
 - `vision/mmproj`: present only when built with `--mmproj`; the engine and `basalt-vision --model FILE.basalt` read it in place.
-  (Lapilli) The BF16 projector and the F16 one Unsloth publishes beside it both do: from v0.19 the engine reads the second's values
-  as BF16 as it loads it (v0.18 refused each picture: `tensor mm.2.weight has an unexpected type or size`). Take the BF16 one if
-  you can choose: the F16 one is converted at each request with a picture, about a second and 0.7 GB of RAM more.
+  (Lapilli) The BF16 projector and the F16 one Unsloth publishes beside it both do: the converter writes the F16 one in the types
+  the encoder reads, and both packs read a picture at the same cost. Up to v0.18 it was copied as it was, and the engine refused
+  each picture: `tensor mm.2.weight has an unexpected type or size`. From v0.19 the engine reads such a pack too, but converts the
+  projector at each request with a picture, about a second and 1 GB of RAM more; a pack made again avoids it.
 - `dspark/gguf`: DeepSeek's DSpark drafter. Attach it to an existing pack without copying weights:
 
 ```sh

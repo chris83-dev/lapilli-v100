@@ -18,8 +18,10 @@ GGUF_MAGIC = b"GGUF"
 # (src/vision/encoder_cuda.cu: `b16` wants BF16, `f32` wants F32). llama.cpp writes the whole projector as F16, so
 # every 2-D matrix has to be rewritten before the pack can serve an image. `hy_v4_flash` is the one projector whose
 # merge products the encoder reads as F32 (hy4::merge_matrix).
+# (Lapilli) DeepSeek's encoder (src/models/deepseek41/vision/encoder.cu) reads a gate beside up and down, and the towers of Hy4 and
+# Inkling 2 (src/vision/encoder_stage.cuh) q, k and v as three matrices. test_pack_vision.py checks these rules against the encoders.
 _HY4_PROJECTOR = "hy_v4_flash"
-_BLOCK_MATRIX = re.compile(r"v\.blk\.\d+\.(attn_qkv|attn_out|ffn_up|ffn_down)\.weight$")
+_BLOCK_MATRIX = re.compile(r"v\.blk\.\d+\.(attn_(qkv|q|k|v|out)|ffn_(gate|up|down))\.weight$")
 
 
 def projector_target_type(name: str, projector: str) -> str:
@@ -59,23 +61,37 @@ def rewrite_projector_types(path) -> bytes:
     from gguf_writer import GGUFWriter
     src = GGUFFile(path)
     projector = str(src.metadata.get("clip.projector_type") or src.metadata.get("clip.vision.projector_type") or "")
-    blob = pathlib.Path(path).read_bytes()
     w = GGUFWriter(alignment=src.alignment)
     for key, value in src.metadata.items():
         if key == "general.file_type" and value == 1 and any(t.type_name == "F16" for t in src.tensors):
             value = 32   # MOSTLY_BF16: the file no longer holds an F16 tensor it claims
         w.add(key, value, src.meta_types.get(key))
-    for t in src.tensors:
-        size = t.expected_bytes()
-        if size is None:
-            raise ValueError(f"{t.name}: {t.type_name} has no known block geometry")
-        at = src.data_start + t.offset
-        data, type_name = blob[at:at + size], t.type_name
-        if type_name == "F16":
-            type_name = projector_target_type(t.name, projector)
-            data = _f16_to(data, type_name)
-        w.add_raw(t.name, t.shape, type_name, data)
+    with open(path, "rb") as f:
+        for t in src.tensors:
+            size = t.expected_bytes()
+            if size is None:
+                raise ValueError(f"{t.name}: {t.type_name} has no known block geometry")
+            f.seek(src.data_start + t.offset)
+            data, type_name = f.read(size), t.type_name
+            if len(data) != size:       # (Lapilli) rewritten, the cut would no longer show
+                raise ValueError(f"the file ends before the data of {t.name}: download it again")
+            if type_name == "F16":
+                type_name = projector_target_type(t.name, projector)
+                data = _f16_to(data, type_name)
+            w.add_raw(t.name, t.shape, type_name, data)
     return w.to_bytes()
+
+
+def rewritten_projector(path) -> bytes | None:
+    """(Lapilli) The projector's bytes for the pack when it carries F16 tensors, which is said; None when the file goes in as it is."""
+    if not projector_needs_fix(path):
+        return None
+    try:
+        data = rewrite_projector_types(path)
+    except ValueError as e:
+        raise SystemExit(f"convert: {path}: {e}") from None
+    print(f"note: the F16 tensors of {pathlib.Path(path).name} are written as BF16 and F32, the types the image encoder reads", flush=True)
+    return data
 
 ALIGNMENT = 32
 _INITIAL_READ = 8 << 20
@@ -156,9 +172,7 @@ def vocab_only_gguf(path: str) -> bytes | None:
 def vision_sections(mmproj_path, native_paths, fix_types=False):
     """`fix_types`: rewrite the projector's F16 tensors into the types the encoder reads (only when the arch asks for
     it, since another model's projector may hold different tensors under the same names)."""
-    mmproj_types = None
-    if fix_types and projector_needs_fix(mmproj_path):
-        mmproj_types = rewrite_projector_types(mmproj_path)
+    mmproj_types = rewritten_projector(mmproj_path) if fix_types else None
     out = [("vision/mmproj", mmproj_types, str(mmproj_path), 0, os.path.getsize(mmproj_path))]
     if mmproj_types is not None:
         out[0] = ("vision/mmproj", mmproj_types, None, 0, len(mmproj_types))

@@ -13,7 +13,7 @@ tools/convert/convert.py.
                         token_embd, output    -> BF16 (dequantized if quantized; trimmed to vocab_size_unpadded)
                         loop_*_ctrl_*         -> BF16 (rounded from F32/F16 if needed)
                         norms, convs, clips, router, bias, queries -> F32
-  vision/mmproj       copied from --mmproj or --sections-from if supplied
+  vision/mmproj       from --mmproj (its F16 tensors as BF16 or F32, which the encoder reads) or --sections-from if supplied
   tokenizer/*, meta   extracted from the source GGUF
 
 Needs numpy.
@@ -40,6 +40,7 @@ import ggufq  # noqa: E402
 from gguf_reader import BLOCK_GEOMETRY, GGUFFile, TensorInfo  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import ModelFile, TENSOR_ALIGN, Stream  # noqa: E402
+from pack_vision import rewritten_projector  # noqa: E402
 
 ARCH = "inkling2"
 TYPE_ID = {"F32": 0, "Q8_0": 8, "BF16": 30, "NVFP4": 40}
@@ -523,6 +524,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     mmproj = pathlib.Path(a.mmproj) if a.mmproj else None
     if mmproj and not mmproj.is_file():
         die(f"missing --mmproj: {mmproj}")
+    projector = rewritten_projector(mmproj) if mmproj else None      # (Lapilli) None: the file goes in as it is
 
     t0 = time.monotonic()
     workers = max(1, a.workers)
@@ -675,7 +677,10 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
             # 3. Optional vision/mmproj
             vision_meta = None
             if mmproj:
-                job.file("vision/mmproj", mmproj)
+                if projector is not None:
+                    job.bytes("vision/mmproj", projector)
+                else:
+                    job.file("vision/mmproj", mmproj)
                 vision_meta = {"projector": "inkling2v", "source": mmproj.name}
             elif base and "vision/mmproj" in base.sections:
                 off, sz = base.sections["vision/mmproj"][:2]

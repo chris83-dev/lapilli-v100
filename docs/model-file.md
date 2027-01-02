@@ -53,8 +53,9 @@ python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPRO
 `--help` describes every input. `--compat-bf16` converts GGUF projections stored in another type to the BF16 the engine reads. A
 pack built this way without the official tuned drafter is slower than the official file. `--mmproj` takes the projector as
 llama.cpp's converter writes it: a model whose encoder reads its matrices as BF16 or F32 (qwen4exp) gets them rewritten on
-the way into the pack (`pack_vision.projector_target_type`), so an F16 projector is not a problem. (Lapilli) Another model's pack
-keeps the projector as it is given, and the engine reads an F16 one as the BF16 and F32 it asks for.
+the way into the pack (`pack_vision.projector_target_type`), so an F16 projector is not a problem. (Lapilli) The same goes for
+DeepSeek-V4.1-Flash, Hy4-flash and Inkling 2 Mini. A GLM pack keeps the projector as it is given: the engine reads no picture with
+that model.
 
 (Lapilli) Attention and feed-forward projections of a qwen4exp GGUF in a type a V100 has no kernel for are written as Q8_0, or the
 GGUF is refused: [which types](models/qwen4-35b-a3b.md#from-a-gguf).

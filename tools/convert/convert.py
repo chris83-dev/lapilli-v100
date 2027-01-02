@@ -388,14 +388,17 @@ def convert(a) -> None:
         gc.collect()
         die(err)
 
-    vision_extra = []
+    vision_extra, projector = [], None
+    if vision and base is None and arch.mmproj_only and arch.vision_projector_types:
+        import pack_vision
+        projector = pack_vision.rewritten_projector(mmproj)
     if vision and base is None and not arch.mmproj_only:
         fn = load_vision_helper()
         if fn is None:
             print("note: pack_vision.py (vision_sections) not found; only vision/mmproj is written")
         else:
             vision_extra = list(fn(str(mmproj), [str(p) for p in model.paths],
-                                   fix_types=getattr(arch, "vision_projector_types", False)))
+                                   fix_types=arch.vision_projector_types))
 
     if out.parent and not out.parent.exists():
         die(f"{out.parent} does not exist")
@@ -505,7 +508,9 @@ def convert(a) -> None:
                 job.hc8()
             written = {e[0] for e in w.entries}
             if vision and base is None:
-                if not any(e[0] == "vision/mmproj" for e in vision_extra):
+                if projector is not None:
+                    job.bytes("vision/mmproj", projector)
+                elif not any(e[0] == "vision/mmproj" for e in vision_extra):
                     job.file("vision/mmproj", mmproj)
                 for name, data, src, off, size in vision_extra:
                     if name in written:
@@ -535,7 +540,7 @@ def convert(a) -> None:
                                                   "expert_format": "q2_0", "draft_vocab": draft_vocab is not None,
                                                   "dense": ({"tuning": "self_distilled", "sha256": mtp.tuned_sha256}
                                                             if mtp.tuned else {"tuning": None})},
-                "vision": base_meta.get("vision") if base is not None else None if not vision else {"mmproj": "vision/mmproj", "mmproj_bytes": mmproj.stat().st_size,
+                "vision": base_meta.get("vision") if base is not None else None if not vision else {"mmproj": "vision/mmproj", "mmproj_bytes": dict(job.rows)["vision/mmproj"],
                                                     "extra": [v[0] for v in vision_extra]},
                 **({"dspark": dspark_record(dict(job.rows)["dspark/gguf"])} if dspark else {}),
                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),

@@ -15,6 +15,7 @@ import verify_pack  # noqa: E402
 from arch.hy4flash import Hy4Flash  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
+from test_pack_vision import check_projector, f16_projector  # noqa: E402
 
 N_EXPERT, N_BLOCKS, ROWS, WIDTH = 4, 4, 8, 96     # blocks 0 (dense), 1, 2 (MoE), 3 (next-n)
 BLOCK = {"Q4_K": 144, "Q6_K": 210, "Q8_0": 34}
@@ -246,6 +247,15 @@ class Hy4FlashTest(unittest.TestCase):
         self.assertEqual(meta["vision"]["mmproj_bytes"], mmproj.stat().st_size)
         self.assertEqual(meta["license"]["quantized_by"], "Someone")
         self.assertEqual(meta["license"]["text"], "Tencent Hy License, Version 1.0\n")
+
+    def test_an_f16_projector_goes_in_as_the_encoder_reads_it(self):      # (Lapilli) q, k and v apart, the merge products in F32
+        proj = self.t / "mmproj-F16.gguf"
+        bf16 = [f"v.blk.1.{x}.weight" for x in ("attn_q", "attn_k", "attn_v", "attn_out", "ffn_up", "ffn_down")]
+        values = f16_projector(proj, "hy_v4_flash", [*bf16, "mm.0.weight", "mm.2.weight", "v.patch_embd.weight"], ["mm.pre_norm.weight"])
+        convert.convert(self.args(mmproj=str(proj)))
+        m = ModelFile(str(self.t / "out.basalt"))
+        check_projector(self, m.read("vision/mmproj"), values, bf16)
+        self.assertEqual(json.loads(m.read("meta"))["vision"]["mmproj_bytes"], m.section("vision/mmproj")[1])
 
     def test_sections_from_copies_dfly_avoids_duplicate_mtp_and_supports_dry_run(self):
         import dfly_attach

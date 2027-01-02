@@ -1,5 +1,8 @@
 """A tiny synthetic deepseek41 GGUF converted end to end: sections, meta, expert layout and the Engram section."""
+import contextlib
+import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -13,6 +16,7 @@ import convert  # noqa: E402
 import verify_pack  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
+from test_pack_vision import check_projector, f16_projector  # noqa: E402
 
 N_EXPERT, N_LAYERS, ROWS = 4, 2, 5
 TOKENS = ["a", "b", "c", "d"]
@@ -277,6 +281,35 @@ class DeepSeek41Test(unittest.TestCase):
         meta = json.loads(m.read("meta"))
         self.assertEqual(meta["vision"]["mmproj"], "vision/mmproj")
         self.assertEqual(meta["vision"]["mmproj_bytes"], proj.stat().st_size)
+
+    def test_an_f16_projector_goes_in_as_the_encoder_reads_it(self):      # (Lapilli)
+        proj = self.t / "mmproj-F16.gguf"
+        bf16 = ["mm.1.weight", "mm.2.weight", *(f"v.blk.0.{x}.weight" for x in ("attn_qkv", "attn_out", "ffn_gate", "ffn_up", "ffn_down"))]
+        values = f16_projector(proj, "deepseek41v", [*bf16, "v.patch_embd.weight"], ["v.post_ln.weight", "mm.1.bias", "v.blk.0.ln1.weight"])
+
+        def build(**kw):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                convert.convert(self.args(force=True, **kw))
+            return out.getvalue()
+        planned = build(mmproj=str(proj), dry_run=True)
+        self.assertFalse((self.t / "out.basalt").exists())
+        self.assertIn("note: the F16 tensors of mmproj-F16.gguf are written", build(mmproj=str(proj)))
+        m = ModelFile(str(self.t / "out.basalt"))
+        data, meta = m.read("vision/mmproj"), json.loads(m.read("meta"))
+        check_projector(self, data, values, bf16)
+        self.assertEqual(meta["vision"], {"mmproj": "vision/mmproj", "mmproj_bytes": len(data), "extra": []})
+        self.assertEqual(int(re.search(r"^ {9}vision/mmproj +\d+ +(\d+)$", planned, re.M)[1]), len(data))
+        self.assertIn(("mmproj-F16.gguf", proj.stat().st_size), [(x["path"], x["size"]) for x in meta["sources"]])
+        ready = self.t / "mmproj-BF16.gguf"      # already in those types: not a byte of it changes, and nothing is said
+        ready.write_bytes(data)
+        self.assertNotIn("note: the F16 tensors", build(mmproj=str(ready)))
+        self.assertEqual(ModelFile(str(self.t / "out.basalt")).read("vision/mmproj"), data)
+        (self.t / "out.basalt").unlink()
+        proj.write_bytes(proj.read_bytes()[:-40])
+        with self.assertRaisesRegex(SystemExit, "mmproj-F16.gguf: the file ends before the data of v.blk.0.ln1.weight"):
+            build(mmproj=str(proj))
+        self.assertEqual(list(self.t.glob("out.basalt*")), [])
 
     def drafter(self, fc="Q8_0"):
         g = GGUFWriter()

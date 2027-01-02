@@ -39,6 +39,7 @@ class Hy4Flash(Arch):
     side_sections = False
     mmproj_only = True            # `--mmproj` adds llama.cpp's hy_v4_flash projector GGUF (the side file of the BF16 checkpoint) as vision/mmproj
     projector_type = "hy_v4_flash"
+    vision_projector_types = True
     needs_hf_dir = True
     sampling_kv = {}
     engram_type = F8_E4M3_RAW     # the source table's type; the BF16 GGUF's is BF16 (hy4flash_bf16.py rounds it)

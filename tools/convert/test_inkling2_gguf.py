@@ -22,6 +22,7 @@ import hy4flash_bf16 as H  # noqa: E402
 import inkling2_gguf as IG  # noqa: E402
 import model_sections as S  # noqa: E402
 from test_checkpoint import needs_regex  # noqa: E402
+from test_pack_vision import check_projector, f16_projector  # noqa: E402
 
 
 # mode MIXED: an ISTA GSQ-RCO-shaped GGUF. Per layer (gate_up, down) expert types, and the dense types.
@@ -561,6 +562,24 @@ class Inkling2GgufTest(unittest.TestCase):
             self.assertEqual(meta["tensors"]["token_embd.weight"]["type"], "BF16")
             self.assertEqual(meta["tensors"]["output.weight"]["type"], "BF16")
             self.assertEqual(meta["tensors"]["output.weight"]["shape"], [64, 12])   # trimmed to vocab_size_unpadded
+
+    @needs_regex
+    def test_the_projector_goes_in_as_the_encoder_reads_it(self):
+        """(Lapilli) An F16 one in BF16 and F32, one already in those types as it is."""
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            src, out, proj, ready = td / "tiny.gguf", td / "tiny.basalt", td / "mmproj-F16.gguf", td / "mmproj-BF16.gguf"
+            _write_synthetic_inkling2_gguf(src, "BF16")
+            bf16 = ["mm.1.weight", "mm.2.weight", *(f"v.blk.1.{x}.weight" for x in ("attn_q", "attn_k", "attn_v", "attn_out", "ffn_up"))]
+            values = f16_projector(proj, "inkling2v", [*bf16, "v.patch_embd.weight", "v.position_embd.weight"], ["v.class_embd"])
+            r = self._run_convert(src, out, "--mmproj", str(proj))
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            data = ModelFile(out).read("vision/mmproj")
+            check_projector(self, data, values, bf16)
+            ready.write_bytes(data)
+            r = self._run_convert(src, out, "--mmproj", str(ready))
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertEqual(ModelFile(out).read("vision/mmproj"), data)
 
     @needs_regex
     def test_expert_types_are_per_layer(self):

@@ -40,7 +40,7 @@ python3 tools/convert/convert.py --verify Hy4-flash-NVFP4.basalt --gguf Hy4-flas
 - The Engram table: E4M3 codes (type 43), to nearest with ties to even, no scale; the exact fraction and RMS error go to
   `meta.quantized_from.engram`.
 - Tokenizer and chat template are the GGUF's, refused unless they equal `--hf-dir`'s. `vision/mmproj` and `dfly` hold the side files
-  whole; `--hf-dir` also gives `LICENSE` and `config.json`.
+  whole (Lapilli: the F16 tensors of a projector as BF16 or F32); `--hf-dir` also gives `LICENSE` and `config.json`.
 - Every rounding is deterministic and runs once,
   in pieces by worker processes. `--verify` repeats each rounding against the BF16 GGUF and compares the bytes; it takes as long as
   the build. How each tensor rounds: [precision](../precision/hy4-flash.md#weights).

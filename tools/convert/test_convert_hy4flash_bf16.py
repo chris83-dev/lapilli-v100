@@ -21,6 +21,7 @@ import model_sections as S  # noqa: E402
 import verify_pack  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
+from test_pack_vision import check_projector, f16_projector  # noqa: E402
 
 N_EXPERT, ROWS, COLS, WIDTH, TABLE_ROWS = 4, 8, 128, 96, 40
 P = "hy_v4_flash."
@@ -303,6 +304,16 @@ class Hy4FlashBf16Test(unittest.TestCase):
         source = S.SourceModel([self.gguf], frozenset())
         with self.assertRaisesRegex(S.ConvertError, "unsupported Hy4 expert variant"):
             H.Plan(source, False, expert_variant="Q4")
+
+    def test_the_projector_goes_in_as_the_encoder_reads_it(self):      # (Lapilli)
+        m = self.build()
+        self.assertEqual(m.read("vision/mmproj"), self.mmproj.read_bytes(), "no F16 tensor: as it is")
+        proj = self.t / "mmproj-F16.gguf"
+        bf16 = [f"v.blk.1.{x}.weight" for x in ("attn_q", "attn_k", "attn_v", "attn_out", "ffn_up", "ffn_down")]
+        values = f16_projector(proj, "hy_v4_flash", [*bf16, "mm.0.weight", "mm.2.weight", "v.patch_embd.weight"], ["mm.pre_norm.weight"])
+        m = self.build(mmproj=str(proj), force=True)
+        check_projector(self, m.read("vision/mmproj"), values, bf16)
+        self.assertEqual(json.loads(m.read("meta"))["vision"]["mmproj_bytes"], m.section("vision/mmproj")[1])
 
     def test_sections_and_meta(self):
         m = self.build()

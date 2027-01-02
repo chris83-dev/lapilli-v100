@@ -85,6 +85,7 @@ class DeepSeek41(Arch):
     mmproj_only = True
     dspark_ok = True
     projector_type = "deepseek41v"
+    vision_projector_types = True
     sampling_kv = {"general.sampling.temp": 1.0, "general.sampling.top_p": 1.0, "general.sampling.top_k": 0}
 
     def license(self, kv):

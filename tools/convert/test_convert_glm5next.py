@@ -18,6 +18,7 @@ from gguf_reader import GGUFFile  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 import iq_fixture  # noqa: E402
 from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
+from test_pack_vision import f16_projector  # noqa: E402
 
 N_EXPERT = 32             # expert_count: the router takes a multiple of 32 and throws otherwise
 TOKENS = ["a", "b", "c"]
@@ -552,6 +553,8 @@ class Glm5NextTest(unittest.TestCase):
         self.assertTrue(m.verify("vision/mmproj"))
         self.assertEqual(m.read("vision/mmproj"), proj.read_bytes())
         self.assertEqual(meta["vision"]["mmproj"], "vision/mmproj")
+        f16_projector(proj, "glm5v", ["mm.1.weight"])      # (Lapilli) no encoder of this engine reads it: kept as it is given
+        self.assertEqual(self.convert(mmproj=str(proj), force=True).read("vision/mmproj"), proj.read_bytes())
 
     def test_a_wrong_projector_is_refused(self):
         proj = self.t / "mmproj.gguf"

@@ -65,7 +65,7 @@ class Glm5Next(Arch):
     name = "glm5next"
     side_sections = False     # no hc8, no --mtp-source: the drafter is the GGUF's last block
     mmproj_only = True        # `--mmproj` adds llama.cpp's glm5v projector GGUF (the side file of the release) as vision/mmproj
-    projector_type = "glm5v"
+    projector_type = "glm5v"   # kept as it is given: the engine has no image encoder for this model
     sampling_kv = {}          # the GGUF carries general.sampling.temp and general.sampling.top_p
 
     def mtp_layers(self, kv):

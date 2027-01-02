@@ -34,6 +34,8 @@ class Arch:
     # only the vision projector section (vision/mmproj), written when --mmproj is given
     mmproj_only = False
     projector_type = ""
+    # (Lapilli) the projector's F16 tensors are written in the types this model's encoder reads (pack_vision)
+    vision_projector_types = False
     # needs the model's Hugging Face directory (--hf-dir) for its license text and config.json
     needs_hf_dir = False
     # takes a DSpark drafter GGUF (--dspark) as the dspark/gguf section

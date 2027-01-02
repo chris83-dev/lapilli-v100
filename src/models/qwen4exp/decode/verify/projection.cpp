@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/core/cuda_cc.hpp"   // (Lapilli) kCudaCC
 #include "basalt/core/device.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
@@ -29,7 +30,8 @@ void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int 
         kernels::dense_tc_type_on(type))
         kernels::dense_tc(type, w, xq, y, n_in, n_out, n, s);
     else {
-        if (mask & bit) note_fallback("dense_tc projection on native_mmvq", bit, type);
+        // (Lapilli) dense_tc needs tensor cores no V100 has: native_mmvq is its path, not a fallback
+        if (basalt::core::kCudaCC != 70 && (mask & bit)) note_fallback("dense_tc projection on native_mmvq", bit, type);
         kernels::native_mmvq(type, w, xq, y, n_in, n_out, n, s);
     }
 }

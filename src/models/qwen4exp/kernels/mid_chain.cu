@@ -34,6 +34,7 @@ using namespace basalt::kernels;
 #endif
 #define mkc MID_NS
 #include "attn_chain_kernel.cuh"
+#include "basalt/core/cuda_cc.hpp"   // (Lapilli) kCudaCC
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
@@ -811,7 +812,9 @@ void MID_FN(mid_chain_init)() {
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     if (!hc_fused_supported() || sms < kMidMinCtas || optin < SMEM_MAX) {
-        basalt::log::warn("basalt", "mid_chain: device not covered (%d SMs, %d B optin smem; need %d, %d): the unfused kernels run", sms, optin, kMidMinCtas, SMEM_MAX);
+        // (Lapilli) said on no V100: none has that much shared memory a block, and the unfused kernels are its own
+        if constexpr (basalt::core::kCudaCC != 70)
+            basalt::log::warn("basalt", "mid_chain: device not covered (%d SMs, %d B optin smem; need %d, %d): the unfused kernels run", sms, optin, kMidMinCtas, SMEM_MAX);
         return;
     }
     d.ctas = sms < kMidCtas ? sms : kMidCtas;

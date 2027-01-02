@@ -2,6 +2,7 @@
 #include "gdn_fold.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
+#include "basalt/core/cuda_cc.hpp"   // (Lapilli) kCudaCC
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
@@ -128,7 +129,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
     // qkv and z in one dense_tc_pair launch for every window width, then the
     // one-launch recurrence with the gated norm
-    if (gdnf && !pair_ok)
+    if (basalt::core::kCudaCC != 70 && gdnf && !pair_ok)   // (Lapilli) no V100 has dense_tc_pair: nothing to note there
         note_fallback("GDN qkv + z without dense_tc_pair", wqkv->native_type,
                       wg->native_type);
     if (gdnf && pair_ok) {

@@ -2,7 +2,7 @@
 documentation (examples/server/api.md) describes it: GET /sdcpp/v1/capabilities, POST /sdcpp/v1/img_gen (202 and a job id),
 GET /sdcpp/v1/jobs/{id} (progress through the sampling steps with a preview, then the result), POST .../cancel. Every
 request body it gets is written, one JSON line each, to the file named by FAKE_SD_LOG; the environment it saw too (its
-CUDA_VISIBLE_DEVICES, whether GGML_CUDA_P2P was set).
+CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER, whether GGML_CUDA_P2P was set).
     python fake_sd_server.py --model-dir D --listen-ip 127.0.0.1 --listen-port P [...]"""
 import base64
 import json
@@ -136,7 +136,7 @@ def main():
     port = int(args[args.index("--listen-port") + 1])
     MODEL_DIR = args[args.index("--model-dir") + 1]
     FILES.update(os.path.relpath(os.path.join(d, n), MODEL_DIR).replace(os.sep, "/") for d, _, names in os.walk(MODEL_DIR) for n in names)
-    note({"argv": args, "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+    note({"argv": args, "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"), "cuda_device_order": os.environ.get("CUDA_DEVICE_ORDER"),
           "ggml_cuda_p2p": "GGML_CUDA_P2P" in os.environ})
     print(f"listening on port {port}", flush=True)
     Server(("127.0.0.1", port), H).serve_forever()

@@ -298,7 +298,8 @@ class Switch(Bench):
             f'"model": {{"recipe": "qwen-image-21", "models": {files("qwen_image_2.1")}}}, "batch_count": 1, "negative_prompt": "blurry", '
             '"sample_params": {"sample_steps": 40, "guidance": {"txt_cfg": 6.0}}}'])
         self.assertEqual(start, {"argv": ["--model-dir", str(self.models), "--listen-ip", "127.0.0.1", "--listen-port", str(self.images.cfg.port),
-                                          "-W", "1024", "-H", "1024"], "cuda_visible_devices": "1", "ggml_cuda_p2p": False})
+                                          "-W", "1024", "-H", "1024"], "cuda_visible_devices": "1",
+                                 "cuda_device_order": "PCI_BUS_ID", "ggml_cuda_p2p": False})   # --images-card counts as nvidia-smi does
 
     def test_a_cancel_reaches_sd_server(self):
         job = self.images.submit(check({"prompt": "a fox"}))
@@ -637,6 +638,7 @@ class TwoCards(Bench):
         self.assertEqual(sorted((b["seed"], b["batch_count"]) for b in self.bodies()), [(10, 2), (12, 1)])
         starts = [n for n in self.notes() if "argv" in n]
         self.assertEqual(sorted(n["cuda_visible_devices"] for n in starts), ["0", "1"])
+        self.assertEqual({n["cuda_device_order"] for n in starts}, {"PCI_BUS_ID"})      # the same numbers for both programs
         self.assertEqual(len({n["argv"][n["argv"].index("--listen-port") + 1] for n in starts}), 2)
         with self.svc.fifo:
             self.svc.ensure_loaded()

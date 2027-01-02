@@ -385,6 +385,7 @@ class Lane:
             raise RuntimeError(f"Lapilli is for V100 cards only (compute capability 7.0): card {self.card} reports {cap}")
         env = dict(os.environ)
         env.pop("GGML_CUDA_P2P", None)
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # the card's number is nvidia-smi's: CUDA's own order differs
         env["CUDA_VISIBLE_DEVICES"] = str(self.card)
         head = list(self.cfg.server) if isinstance(self.cfg.server, (list, tuple)) else [self.cfg.server]
         args = head + ["--model-dir", self.cfg.models, "--listen-ip", "127.0.0.1",

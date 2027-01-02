@@ -57,7 +57,11 @@ python3 tools/convert/convert.py --verify Qwen4-35B-A3B-Q8_0.basalt --gguf Qwen4
   GGUF's rounding. Routers and indexer are kept exactly.
 - **Projections in BF16:** ISTA-DASLab's GSQ-RCO files keep `attn_k` and `attn_v` in BF16, for which a V100 has no kernel. The
   converter writes them in Q8_0, as the projections of the other packs are, and says so; up to Lapilli v0.18 the pack was made and
-  the engine stopped with `blk.3.attn_k.weight is not served natively`.
+  the engine stopped with `blk.3.attn_k.weight is not served natively`. Their `IQ3_XXS` makes a pack of 30.0 GB with an IQ4_NL
+  n-gram table, and its 40 layers of experts take 11.3 GiB: with a context of 36,864 tokens the engine holds 15.0 GiB of the card.
+  On one V100 (300 W) it writes 131 tokens/s on a conversation, 174 on structured output and 124 on prose, and reads a prompt of
+  16,384 tokens at 4,988. Against BF16, over the suite of 417 conversations: a mean KLD of 0.1617 and the same first token 90.17% of
+  the time (the official NVFP4 pack: 0.0892 and 92.85%).
 - **Not `--mtp-source`:** `mtp_fetch.py` downloads Flash-Next's draft layer, which is 2,560 values wide. The converter refuses it here.
 - **Size:** Unsloth's `Q8_0` (60.0 GB) makes a pack of 61.5 GB, of which 34.2 GB are the 8-bit experts: more than one 32 GB card
   holds, so the rest stays on a second card or in RAM.

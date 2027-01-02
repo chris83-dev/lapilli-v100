@@ -352,17 +352,23 @@ def convert(a) -> None:
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}
         mtp_ids = arch.mtp_layers(kv)
         in_mtp = lambda n: (m := re.match(r"blk\.(\d+)\.", n)) is not None and int(m.group(1)) in mtp_ids
+        # (Lapilli) the model's own projections only: the drafter's floats are read from mtp/dense
+        rows = S.RowsQ8(model, [x for x in tensors if arch.rows_q8(x[0], x[4]) and not in_mtp(x[0])])
+        tensors = [rows.entry(x) for x in tensors]
+        if rows.names:
+            kinds = ", ".join(sorted({n.split(".", 2)[2].removesuffix(".weight") for n in rows.names}))
+            print(f"note: {len(rows.names)} projections stored as floats ({kinds}) are written as Q8_0: a V100 has no kernel for BF16 rows", flush=True)
         mtp_gguf = None
         if mtp_ids:
             # the drafter's layers come from the GGUF itself: its own dense pool and experts, the main sections without them
             # the drafter's float tensors move to mtp/dense; its quantized ones stay where every other quantized
             # tensor is served from, the `gguf` section, and are listed as kind-0 rows of mtp/dense.index
             tensors = [x for x in tensors if not in_mtp(x[0]) or x[4].type_name not in S.FLOAT]
-            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
+            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n), rows_q8=rows.names)
             experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])
             mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
         else:
-            dense = S.Dense(model, a.compat_bf16, arch)
+            dense = S.Dense(model, a.compat_bf16, arch, rows_q8=rows.names)
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
             experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
@@ -412,7 +418,7 @@ def convert(a) -> None:
                 job.chunks("experts", experts.chunks(), experts.total)
                 job.bytes("experts.layout", experts.layout_text())
             t = time.time()
-            offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
+            offs = w.add_parts("gguf", (rows.part(x) for x in tensors), TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tensor_offsets = dict(zip((x[0] for x in tensors), offs))
             own_entries = {}
@@ -523,7 +529,7 @@ def convert(a) -> None:
                 "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                    "bytes": nb, "offset": tensor_offsets[n]}
                                for n, _, _, nb, t in tensors}, **own_entries},
-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
+                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records + rows.records},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),

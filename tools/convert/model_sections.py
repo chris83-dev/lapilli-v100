@@ -8,6 +8,7 @@ Sections are produced as byte-chunk iterators for ModelWriter.add_chunks. Needs 
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
@@ -353,12 +354,52 @@ def _sha256_array(arr: np.ndarray) -> str:
     return h.hexdigest()
 
 
+def q8_rows(raw: np.ndarray, type_name: str, ne0: int, name: str) -> tuple[bytes, float]:
+    """(Lapilli) Float rows of `ne0` values as Q8_0 (ggml's rounding), and the largest error of a value."""
+    values = _dequantize(raw, type_name).reshape(-1, ne0)
+    if not np.isfinite(values).all():
+        raise ConvertError(f"{name}: cannot convert non-finite weights to Q8_0")
+    data = q8_0(values)
+    got = q8_0_values(np.frombuffer(data, dtype=np.uint8))
+    return data, float(np.max(np.abs(got.reshape(values.shape) - values))) if values.size else 0.0
+
+
+class RowsQ8:
+    """(Lapilli) The projections a GGUF stores as floats (Arch.rows_q8), as the Q8_0 rows of `gguf` a V100 multiplies. `tensors` are
+    entries of convert.source_tensors; `records` describes each conversion for meta.conversions once the section is written."""
+
+    def __init__(self, model: SourceModel, tensors):
+        self.model = model
+        self.names = frozenset(x[0] for x in tensors)
+        self.records: list[dict] = []
+
+    def entry(self, x):
+        """The entry `x` as the pack holds it: its own, or the Q8_0 form of a projection."""
+        name, path, at, size, t = x
+        if name not in self.names:
+            return x
+        t = dataclasses.replace(t, type_id=8, type_name="Q8_0")
+        return name, path, at, t.expected_bytes(), t
+
+    def part(self, x):
+        """Its bytes, as ModelWriter.add_parts takes them: read as the section reaches them."""
+        name, path, at, size, _ = x
+        if name not in self.names:
+            return path, at, size
+        t, raw = self.model.where[name][1], self.model.bytes(name)
+        data, worst = q8_rows(raw, t.type_name, int(t.shape[0]), name)
+        self.records.append({"name": name, "shard": pathlib.Path(path).name, "src_type": t.type_name, "dst_type": "Q8_0",
+                             "method": f"{t.type_name.lower()}->q8_0 rows: a V100 has no kernel for BF16 ones", "exact": False,
+                             "max_abs_err": worst, "source_sha256": _sha256_array(raw)})
+        return data
+
+
 class Dense:
     """The `dense` section: `plan` validates every tensor first, `chunks` streams the pool and fills `rows` and `records`,
         `index_text` is the `dense.index`."""
 
-    def __init__(self, model: SourceModel, compat_bf16: bool = False, arch=QWEN, only=None):
-        """`only`: a predicate on tensor names; the tensors it rejects are not in this pool."""
+    def __init__(self, model: SourceModel, compat_bf16: bool = False, arch=QWEN, only=None, rows_q8=frozenset()):
+        """`only`: a predicate on tensor names; the tensors it rejects are not in this pool. `rows_q8`: RowsQ8.names."""
         self.model = model
         self.arch = arch
         self.compat_bf16 = compat_bf16
@@ -372,7 +413,7 @@ class Dense:
                 continue
             form = arch.form_of(name)
             # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16)
-            native = t.type_name not in FLOAT and arch.native(name, t.type_name)
+            native = name in rows_q8 or (t.type_name not in FLOAT and arch.native(name, t.type_name))
             # a row gives the first dimension and the rest flattened; meta.tensors has a served tensor's own shape
             if t.type_name not in FLOAT and not native and not compat_bf16:
                 problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")

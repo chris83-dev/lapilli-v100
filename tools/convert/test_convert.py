@@ -622,6 +622,78 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("verify_pack:", r.stderr)
 
+    def float_projections(self, name="rows.gguf", **other):
+        """(Lapilli) The tiny model with projections stored as floats, as the GSQ-RCO files of Qwen4-35B-A3B store attn_k and attn_v."""
+        rng = np.random.default_rng(5)
+        g = GGUFWriter()
+        g.add("general.architecture", "qwen")
+        g.add("qwen.block_count", 1, "u32")
+        g.add("tokenizer.ggml.tokens", TOKENS)
+        g.add("tokenizer.chat_template", "{{ x }}")
+        g.add_f32("token_embd.weight", self.embd)
+        g.add_f32("per_layer_token_embd.weight", self.ple)
+        g.add_f32("blk.0.ffn_gate_inp.weight", self.router)
+        g.add_q2_0("blk.0.attn_gate.weight", self.q2, [64, 2])
+        k, v, o = (rng.standard_normal((n, 64)).astype(np.float32) for n in (3, 5, 2))
+        bf16 = lambda a: (a.view(np.uint32) >> 16).astype("<u2")
+        self.floats = {"attn_k": (bf16(k).astype("<u4") << 16).view("<f4"), "attn_v": v.astype("<f2").astype("<f4"), "attn_output": o}
+        g.add_raw("blk.0.attn_k.weight", [64, 3], "BF16", other.get("k", bf16(k).tobytes()))
+        g.add_raw("blk.0.attn_v.weight", [64, 5], "F16", v.astype("<f2").tobytes())
+        g.add_raw("blk.0.attn_output.weight", [64, 2], "F32", o.astype("<f4").tobytes())
+        g.add_raw("blk.0.indexer.k_proj.weight", [64, 2], "BF16", bf16(k[:2]).tobytes())      # read from the dense pool, in BF16
+        g.add_raw("blk.0.attn_q.weight", [48, 2], "BF16", bf16(k[:2, :48].copy()).tobytes())      # no whole Q8_0 block a row
+        for role, shape in (("gate", (3, 2, N_EXPERT)), ("up", (3, 2, N_EXPERT)), ("down", (2, 3, N_EXPERT))):
+            g.add_f32(f"blk.0.ffn_{role}_exps.weight", rng.standard_normal(shape).astype(np.float32))
+        self.tok["vocab.json"] = json.dumps({t: i for i, t in enumerate(TOKENS)}).encode()
+        return g.write(self.t / name)
+
+    def test_float_projections_are_written_as_q8_0_rows(self):      # (Lapilli) a V100 has no kernel for BF16 rows
+        import verify_pack
+        from test_format_and_perf import _ref_q8_0
+        src = self.float_projections()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            convert.convert(self.args(gguf=[str(src)]))
+        self.assertIn("note: 3 projections stored as floats (attn_k, attn_output, attn_v) are written as Q8_0", out.getvalue())
+        m = self.model()
+        meta, gguf = json.loads(m.read("meta")), m.read("gguf")
+        rows = {l.split()[0]: l.split() for l in m.read("dense.index").decode().splitlines() if not l.startswith("#")}
+        records = {x["name"]: x for x in meta["conversions"]["tensors"]}
+        for short, values in self.floats.items():
+            name = f"blk.0.{short}.weight"
+            e, want = meta["tensors"][name], _ref_q8_0(values)
+            self.assertEqual((e["type"], e["type_id"], e["shape"], e["bytes"]), ("Q8_0", 8, [64, len(values)], 68 * len(values)))
+            self.assertEqual(gguf[e["offset"]:e["offset"] + e["bytes"]], want, name)
+            self.assertEqual((rows[name][2], rows[name][4]), ("0", "0"), "served from gguf, as any quantized projection")
+            self.assertEqual((records[name]["dst_type"], records[name]["exact"]), ("Q8_0", False))
+            self.assertLess(records[name]["max_abs_err"], 0.02)
+        for name in ("blk.0.indexer.k_proj.weight", "blk.0.attn_q.weight"):
+            self.assertEqual(meta["tensors"][name]["type"], "BF16")
+            self.assertNotEqual(rows[name][4], "0")
+            self.assertNotIn(name, records)
+        plan = self.planned(gguf=[str(src)], out=str(self.t / "plan.basalt"))
+        self.assertEqual(plan, {n: m.section(n)[1] for n in m.names()}, "a dry run says the sizes a build writes")
+        pack = str(self.t / "out.basalt")
+        self.assertTrue(verify_pack.verify(pack, str(src), workers=1))
+        other = self.floats["attn_k"].copy()
+        other[1, 7] += 1.0
+        changed = self.float_projections("changed.gguf", k=(other.view(np.uint32) >> 16).astype("<u2").tobytes())
+        self.assertFalse(verify_pack.verify(pack, str(changed), workers=1), "the rows of another model")
+
+        def rewritten(name, edit):
+            w = ModelWriter(str(self.t / name))
+            for n in m.names():
+                w.add_bytes(n, edit(n, m.read(n)))
+            w.close()
+            return str(self.t / name)
+        at = meta["tensors"]["blk.0.attn_v.weight"]["offset"] + 5
+        flip = lambda n, b: b[:at] + bytes([b[at] ^ 1]) + b[at + 1:] if n == "gguf" else b
+        self.assertFalse(verify_pack.verify(rewritten("flip.basalt", flip), str(src), workers=1), "one code changed")
+        lie = lambda n, b: b.replace(b'"dst_type":"Q8_0"', b'"dst_type":"Q4_0"') if n == "meta" else b
+        self.assertFalse(verify_pack.verify(rewritten("lie.basalt", lie), str(src), workers=1), "a record that does not say it")
+        routed = lambda n, b: b.replace(b'"name":"blk.0.attn_v.weight"', b'"name":"blk.0.ffn_gate_inp.weight"') if n == "meta" else b
+        self.assertFalse(verify_pack.verify(rewritten("routed.basalt", routed), str(src), workers=1), "a tensor that is no projection")
+
     def test_four_dimensional_padding_preserves_merged_weights_and_experts(self):
         import verify_pack
         self.writer.add("qwen4exp.ssm.time_step_rank", 2, "u32")

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import hashlib
 import json
 import math
@@ -253,6 +254,11 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
+    rows_q8 = {n for n, r in converted.items() if r.get("dst_type") == "Q8_0"}       # (Lapilli) model_sections.RowsQ8
+    for n in sorted(rows_q8):
+        if n not in src.where or not arch.rows_q8(n, src.where[n][1]):
+            bad(f"{n}: meta.conversions says Q8_0 rows, which the source gives no reason for")
+    rows_q8 &= set(src.where)
     print(f"{pack}: {len(m.names())} sections in {len(m.parts)} file(s), {m.total_bytes} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
 
     # sections: alignment and checksums
@@ -352,6 +358,9 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
             pass
         else:
             e = loc[3]
+            if name in rows_q8:
+                t = dataclasses.replace(t, type_id=8, type_name="Q8_0")
+                nb = t.expected_bytes()
             if e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
                 bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, the source {t.type_name} {list(t.shape)} {nb}")
             if loc[0] == "gguf" and loc[1] % TENSOR_ALIGN:
@@ -411,6 +420,16 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
                 if loc[1] < 0 or loc[2] < 0 or loc[1] + loc[2] > sec_size:
                     return name, False
                 converted_locs.append((q, sec_off + loc[1], loc[2], loc[3]))
+            elif loc[0] == "gguf" and name in rows_q8:
+                raw = reader.read(*rng)
+                try:
+                    want = np.frombuffer(S.q8_rows(raw, t.type_name, int(t.shape[0]), name)[0], dtype=np.uint8)
+                except (S.ConvertError, ValueError):
+                    return name, False
+                q, sec_off, _ = m.at("gguf")
+                if want.size != loc[2] or not reader.equal(want, (q, sec_off + loc[1]), want.size) or \
+                        converted[name].get("source_sha256") not in (None, sha(raw)):
+                    return name, False
             elif not pack_range_equal(rng, loc):
                 return name, False
         if converted_locs:

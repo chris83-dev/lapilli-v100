@@ -1,6 +1,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/core/cuda_cc.hpp"   // (Lapilli) kCudaCC
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -74,6 +75,10 @@ inline bool native_of(const WeightRef* w, const std::string& name, std::string& 
     if (w == nullptr) return false;
     if (w->native_data == nullptr) {
         err = "verify: " + name + " is not served natively";
+        // (Lapilli) native_mmvq_supported: the two forms of a projection that only newer cards multiply
+        if (basalt::core::kCudaCC == 70)
+            err += ": a V100 has no kernel for a BF16 or MXFP8 projection. Convert the model with this version's "
+                   "tools/convert/convert.py, which writes its BF16 projections as Q8_0";
         return false;
     }
     return true;

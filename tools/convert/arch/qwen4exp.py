@@ -34,6 +34,8 @@ FORM = {
 }
 # PLE key encodings the engine reads natively; other quantized keys need --compat-bf16
 NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
+# (Lapilli) the projections the engine multiplies where `gguf` holds them (NativeDense::projection_name)
+PROJECTION = re.compile(r"blk\.\d+\.(attn_(qkv|gate|q|k|v|output)|ssm_out|ffn_(gate|up|down)(_shexp)?)\.weight")
 
 
 class Qwen4Exp(Arch):
@@ -47,6 +49,10 @@ class Qwen4Exp(Arch):
 
     def native(self, name, type_name):
         return self.form_of(name) is None or (re.fullmatch(r"blk\.\d+\.ple_key\.weight", name) is not None and type_name in NATIVE_PLE_KEY)
+
+    def rows_q8(self, name, tensor):
+        return tensor.type_name in ("BF16", "F16", "F32") and PROJECTION.fullmatch(name) is not None and \
+            len(tensor.shape) == 2 and tensor.shape[0] % 32 == 0
 
     def split_source(self, model, kv):
         """llama.cpp's converter writes the matmuls that read one input as one weight [a | b] (rows of a, then rows of b) when the

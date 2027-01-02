@@ -55,6 +55,9 @@ python3 tools/convert/convert.py --verify Qwen4-35B-A3B-Q8_0.basalt --gguf Qwen4
 - **`--compat-bf16`:** the engine reads the hyper-connections' matrices, the GDN's alpha and beta and the n-gram embedding's value
   projection in BF16, and an 8-bit GGUF stores them in Q8_0 (303 matrices in Unsloth's). The option turns them into BF16, with the
   GGUF's rounding. Routers and indexer are kept exactly.
+- **Projections in BF16:** ISTA-DASLab's GSQ-RCO files keep `attn_k` and `attn_v` in BF16, for which a V100 has no kernel. The
+  converter writes them in Q8_0, as the projections of the other packs are, and says so; up to Lapilli v0.18 the pack was made and
+  the engine stopped with `blk.3.attn_k.weight is not served natively`.
 - **Not `--mtp-source`:** `mtp_fetch.py` downloads Flash-Next's draft layer, which is 2,560 values wide. The converter refuses it here.
 - **Size:** Unsloth's `Q8_0` (60.0 GB) makes a pack of 61.5 GB, of which 34.2 GB are the 8-bit experts: more than one 32 GB card
   holds, so the rest stays on a second card or in RAM.

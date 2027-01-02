@@ -48,6 +48,11 @@ class Arch:
         """A quantized tensor the engine reads from the source bytes as they are."""
         return self.form_of(name) is None
 
+    def rows_q8(self, name: str, tensor) -> bool:
+        """(Lapilli) A projection stored as floats that the engine multiplies where `gguf` holds it: written there as Q8_0 (model_sections
+        RowsQ8), since a V100 has no kernel for BF16 rows."""
+        return False
+
     def split_source(self, model, kv: dict) -> None:
         """Rewrites the source model's tensor table before anything reads it (a weight a converter stored merged is two tensors
         of the pack)."""

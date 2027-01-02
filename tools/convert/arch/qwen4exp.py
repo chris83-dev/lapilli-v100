@@ -34,8 +34,15 @@ FORM = {
 }
 # PLE key encodings the engine reads natively; other quantized keys need --compat-bf16
 NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
-# (Lapilli) the projections the engine multiplies where `gguf` holds them (NativeDense::projection_name)
-PROJECTION = re.compile(r"blk\.\d+\.(attn_(qkv|gate|q|k|v|output)|ssm_out|ffn_(gate|up|down)(_shexp)?)\.weight")
+# (Lapilli) the projections the engine multiplies where `gguf` holds them (NativeDense::projection_name), and the types a V100 does it
+# in (native_mmvq_supported). One in another type is written as Q8_0 when tools/ggufq.py reads that type back, and refused otherwise.
+# test_convert_qwen4exp_rows.py holds the three lists to the engine's source and to what ggufq.py reads.
+PROJECTIONS = ("attn_qkv", "attn_gate", "ssm_out", "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate_shexp", "ffn_up_shexp",
+               "ffn_down_shexp", "ffn_gate", "ffn_up", "ffn_down")
+PROJECTION = re.compile(r"blk\.\d+\.(" + "|".join(PROJECTIONS) + r")\.weight")
+SERVED_ROWS = frozenset({"Q4_0", "Q5_0", "Q5_1", "Q8_0", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S",
+                         "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS", "Q2_0"})
+READABLE_ROWS = frozenset({"BF16", "F16", "F32", "Q2_K", "Q4_1", "IQ1_S"})
 
 
 class Qwen4Exp(Arch):
@@ -50,9 +57,23 @@ class Qwen4Exp(Arch):
     def native(self, name, type_name):
         return self.form_of(name) is None or (re.fullmatch(r"blk\.\d+\.ple_key\.weight", name) is not None and type_name in NATIVE_PLE_KEY)
 
+    def unserved(self, name, tensor):
+        return PROJECTION.fullmatch(name) is not None and tensor.type_name not in SERVED_ROWS
+
     def rows_q8(self, name, tensor):
-        return tensor.type_name in ("BF16", "F16", "F32") and PROJECTION.fullmatch(name) is not None and \
+        return self.unserved(name, tensor) and tensor.type_name in READABLE_ROWS and \
             len(tensor.shape) == 2 and tensor.shape[0] % 32 == 0
+
+    def check_tensors(self, tensors, kv=None):
+        """(Lapilli) A projection nothing can be made of: the engine would load the whole pack, then stop there. A GGUF of a family
+        without rules of its own is converted with these ones, and is left alone: its engine may read such rows elsewhere."""
+        from model_sections import ConvertError
+        lost = {n: t.type_name for n, t in tensors.items() if self.unserved(n, t) and t.type_name not in READABLE_ROWS}
+        if lost and (kv or {}).get("general.architecture") == self.name:
+            name, kind = next(iter(lost.items()))
+            more = f" (and {len(lost) - 1} more projections: {', '.join(sorted(set(lost.values())))})" if len(lost) > 1 else ""
+            raise ConvertError(f"{name} is {kind}{more}: a V100 has no kernel for a projection in that type, and this converter cannot "
+                               "read it back to write it as Q8_0. Take a GGUF of this model in another type, Q8_0 or Q4_K_M for example")
 
     def split_source(self, model, kv):
         """llama.cpp's converter writes the matmuls that read one input as one weight [a | b] (rows of a, then rows of b) when the

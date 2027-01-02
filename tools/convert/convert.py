@@ -346,7 +346,7 @@ def convert(a) -> None:
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
-        arch.check_tensors({n: t for n, _, _, _, t in tensors})
+        arch.check_tensors({n: t for n, _, _, _, t in tensors}, kv)
         for k, v in arch.sampling_kv.items():
             kv.setdefault(k, v)
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}
@@ -355,9 +355,8 @@ def convert(a) -> None:
         # (Lapilli) the model's own projections only: the drafter's floats are read from mtp/dense
         rows = S.RowsQ8(model, [x for x in tensors if arch.rows_q8(x[0], x[4]) and not in_mtp(x[0])])
         tensors = [rows.entry(x) for x in tensors]
-        if rows.names:
-            kinds = ", ".join(sorted({n.split(".", 2)[2].removesuffix(".weight") for n in rows.names}))
-            print(f"note: {len(rows.names)} projections stored as floats ({kinds}) are written as Q8_0: a V100 has no kernel for BF16 rows", flush=True)
+        for line in rows.notes():
+            print(line, flush=True)
         mtp_gguf = None
         if mtp_ids:
             # the drafter's layers come from the GGUF itself: its own dense pool and experts, the main sections without them

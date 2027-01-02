@@ -56,6 +56,9 @@ llama.cpp's converter writes it: a model whose encoder reads its matrices as BF1
 the way into the pack (`pack_vision.projector_target_type`), so an F16 projector is not a problem. (Lapilli) Another model's pack
 keeps the projector as it is given, and the engine reads an F16 one as the BF16 and F32 it asks for.
 
+(Lapilli) Attention and feed-forward projections of a qwen4exp GGUF in a type a V100 has no kernel for are written as Q8_0, or the
+GGUF is refused: [which types](models/qwen4-35b-a3b.md#from-a-gguf).
+
 `--mtp-source` is Flash-Next's draft layer, the one `mtp_fetch.py` downloads. For another model, `--sections-from PACK.basalt` takes
 the drafter and the vision tower from a pack of that model, in place of `--mmproj`, `--mtp-source` and `--draft-vocab`: see
 [Qwen4-35B-A3B from a GGUF](models/qwen4-35b-a3b.md#from-a-gguf).

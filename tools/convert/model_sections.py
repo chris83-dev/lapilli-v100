@@ -355,7 +355,7 @@ def _sha256_array(arr: np.ndarray) -> str:
 
 
 def q8_rows(raw: np.ndarray, type_name: str, ne0: int, name: str) -> tuple[bytes, float]:
-    """(Lapilli) Float rows of `ne0` values as Q8_0 (ggml's rounding), and the largest error of a value."""
+    """(Lapilli) Rows of `ne0` values as Q8_0 (ggml's rounding), and the largest error of a value."""
     values = _dequantize(raw, type_name).reshape(-1, ne0)
     if not np.isfinite(values).all():
         raise ConvertError(f"{name}: cannot convert non-finite weights to Q8_0")
@@ -365,13 +365,32 @@ def q8_rows(raw: np.ndarray, type_name: str, ne0: int, name: str) -> tuple[bytes
 
 
 class RowsQ8:
-    """(Lapilli) The projections a GGUF stores as floats (Arch.rows_q8), as the Q8_0 rows of `gguf` a V100 multiplies. `tensors` are
-    entries of convert.source_tensors; `records` describes each conversion for meta.conversions once the section is written."""
+    """(Lapilli) The projections a GGUF stores in a type a V100 has no kernel for (Arch.rows_q8), as the Q8_0 rows of `gguf` it
+    multiplies. `tensors` are entries of convert.source_tensors; `records` describes each conversion for meta.conversions once the
+    section is written."""
 
     def __init__(self, model: SourceModel, tensors):
         self.model = model
-        self.names = frozenset(x[0] for x in tensors)
+        self.tensors = list(tensors)
+        self.names = frozenset(x[0] for x in self.tensors)
         self.records: list[dict] = []
+
+    @staticmethod
+    def why(type_name: str) -> str:
+        return "a V100 has no kernel for BF16" if type_name in FLOAT else f"the engine has no kernel for {type_name}"
+
+    def notes(self) -> list[str]:
+        """What the converter says of them: the floats together, then each other type with the room it takes."""
+        groups: dict[str, list] = {}
+        for x in self.tensors:
+            groups.setdefault("" if x[4].type_name in FLOAT else x[4].type_name, []).append(x)
+        out = []
+        for ty, mine in sorted(groups.items()):
+            kinds = ", ".join(sorted({x[0].split(".", 2)[2].removesuffix(".weight") for x in mine}))
+            more = sum(self.entry(x)[3] - x[3] for x in mine) / (1 << 30)
+            out.append(f"note: {len(mine)} projections {'in ' + ty if ty else 'stored as floats'} ({kinds}) are written as Q8_0"
+                       f"{f', {more:.2f} GiB more' if ty else ''}: {self.why(ty or 'BF16')} rows")
+        return out
 
     def entry(self, x):
         """The entry `x` as the pack holds it: its own, or the Q8_0 form of a projection."""
@@ -389,7 +408,7 @@ class RowsQ8:
         t, raw = self.model.where[name][1], self.model.bytes(name)
         data, worst = q8_rows(raw, t.type_name, int(t.shape[0]), name)
         self.records.append({"name": name, "shard": pathlib.Path(path).name, "src_type": t.type_name, "dst_type": "Q8_0",
-                             "method": f"{t.type_name.lower()}->q8_0 rows: a V100 has no kernel for BF16 ones", "exact": False,
+                             "method": f"{t.type_name.lower()}->q8_0 rows: {self.why(t.type_name)} ones", "exact": False,
                              "max_abs_err": worst, "source_sha256": _sha256_array(raw)})
         return data
 

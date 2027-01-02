@@ -258,6 +258,8 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
     for n in sorted(rows_q8):
         if n not in src.where or not arch.rows_q8(n, src.where[n][1]):
             bad(f"{n}: meta.conversions says Q8_0 rows, which the source gives no reason for")
+        elif converted[n].get("src_type") != src.where[n][1].type_name:
+            bad(f"{n}: meta.conversions says it was {converted[n].get('src_type')}, the source has {src.where[n][1].type_name}")
     rows_q8 &= set(src.where)
     print(f"{pack}: {len(m.names())} sections in {len(m.parts)} file(s), {m.total_bytes} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
 
@@ -499,9 +501,9 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
         for loc in locs:
             key = loc[0] + (" (bf16/f32 pool)" if loc[0].endswith("dense") else "")
             if loc[0] == "gguf":
-                key = "gguf (" + t.type_name + ")"
+                key = "gguf (" + t.type_name + (" as Q8_0" if name in rows_q8 else "") + ")"
             role[key][0] += 1
-            role[key][1] += arch.own_section_bytes(name, t)
+            role[key][1] += loc[2] if name in rows_q8 else arch.own_section_bytes(name, t)
     print("by section:")
     for k, (n, b) in sorted(role.items()):
         print(f"  {k:<28} {n:>5} tensors {b / (1 << 30):>10.3f} GiB")
@@ -531,6 +533,12 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
     if eng and eng["bytes"] != m.section(eng["section"])[1]:
         bad(f"meta.engram says {eng['bytes']} bytes, section {eng['section']} is {m.section(eng['section'])[1]}")
 
+    # (Lapilli) a pack made before such projections were rewritten agrees with its source, and the engine refuses it
+    kept = sorted({src.where[n][1].type_name for n in meta["tensors"] if n in src.where and n not in rows_q8 and
+                   arch.unserved(n, src.where[n][1])}) if kv.get("general.architecture") == arch.name else []
+    if kept:
+        print(f"note: this pack keeps projections in {', '.join(kept)}, which a V100 has no kernel for: it does not load there. "
+              "Convert the GGUF again")
     print(f"verify: {'OK' if not problems else str(len(problems)) + ' problems'} in {time.time() - t0:.0f} s")
     return not problems
 

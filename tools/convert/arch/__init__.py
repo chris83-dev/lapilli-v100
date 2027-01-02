@@ -49,8 +49,11 @@ class Arch:
         return self.form_of(name) is None
 
     def rows_q8(self, name: str, tensor) -> bool:
-        """(Lapilli) A projection stored as floats that the engine multiplies where `gguf` holds it: written there as Q8_0 (model_sections
-        RowsQ8), since a V100 has no kernel for BF16 rows."""
+        """(Lapilli) An `unserved` projection that can be read back: written as Q8_0 where `gguf` holds it (model_sections RowsQ8)."""
+        return False
+
+    def unserved(self, name: str, tensor) -> bool:
+        """(Lapilli) A projection the engine multiplies where `gguf` holds it, in a type a V100 has no kernel for (floats, Q2_K, MXFP8)."""
         return False
 
     def split_source(self, model, kv: dict) -> None:
@@ -78,8 +81,8 @@ class Arch:
     def check(self, kv: dict, own: dict) -> None:
         """Raise ConvertError when the source does not fit this architecture."""
 
-    def check_tensors(self, tensors: dict) -> None:
-        """Raise ConvertError when any source tensor's type or layout does not fit this architecture."""
+    def check_tensors(self, tensors: dict, kv: dict | None = None) -> None:
+        """Raise ConvertError when any source tensor's type or layout does not fit this architecture; `kv`: the source's metadata."""
 
 
 REGISTRY: dict[str, Arch] = {}

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::vision {
@@ -51,7 +52,8 @@ public:
     const std::string& projector() const { return projector_; }
     /// A tensor by name; null when absent.
     const TensorRef* find(const std::string& name) const;
-    /// A required tensor of the given type and element count (ne product); null with `err` set otherwise.
+    /// A required tensor of the given type and element count (ne product); null with `err` set otherwise. (Lapilli) One
+    /// stored as F16 is given in the F32 or BF16 asked for; its pointer lasts as long as the file's bytes do.
     const TensorRef* need(const std::string& name, uint32_t type, int64_t elems, std::string& err) const;
 
 private:
@@ -62,6 +64,9 @@ private:
     Hparams hp_;
     std::string projector_;
     std::map<std::string, TensorRef> tensors_;
+    /// (Lapilli) F16 tensors in the type a model asked for, by name and type (filled by need, on the loading thread).
+    mutable std::map<std::pair<std::string, uint32_t>, std::pair<TensorRef, std::vector<uint8_t>>> from_f16_;
+    const TensorRef* as_type(const TensorRef& t, uint32_t type) const;
 };
 
 }  // namespace basalt::vision

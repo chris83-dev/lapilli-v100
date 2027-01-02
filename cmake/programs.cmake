@@ -185,6 +185,10 @@ if(BUILD_TESTING)
   target_link_libraries(vision_gemm_cpu_test PRIVATE vision_core warnings)
   basalt_cpu_test(NAME vision_gemm_cpu_test COMMAND vision_gemm_cpu_test)
   set_tests_properties(vision_gemm_cpu_test PROPERTIES SKIP_RETURN_CODE 77)   # (Lapilli) a CPU without AVX2
+  # (Lapilli) a projector stored in F16, read as the BF16 and F32 tensors a model asks for
+  add_executable(vision_mmproj_f16_test tests/vision/mmproj_f16_test.cpp)
+  target_link_libraries(vision_mmproj_f16_test PRIVATE vision_core warnings)
+  basalt_cpu_test(NAME vision_mmproj_f16_test COMMAND vision_mmproj_f16_test)
   if(BASALT_MODEL_HY4FLASH)
     basalt_gpu_test(NAME hy4_encoder_parity COMMAND hy4_encoder_parity)
   endif()

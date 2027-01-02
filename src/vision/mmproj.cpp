@@ -1,6 +1,7 @@
 // src/vision/mmproj.cpp - see basalt/vision/mmproj.hpp.
 #include "basalt/vision/mmproj.hpp"
 
+#include "basalt/artifact/dequant.hpp"   // (Lapilli) fp16_to_fp32
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -103,6 +104,7 @@ void Mmproj::release() {
     mapped_ = false;
     map_ = nullptr;
     tensors_.clear();
+    from_f16_.clear();
 }
 
 Mmproj::~Mmproj() { release(); }
@@ -292,11 +294,45 @@ const TensorRef* Mmproj::find(const std::string& name) const {
 const TensorRef* Mmproj::need(const std::string& name, uint32_t type, int64_t elems, std::string& err) const {
     const TensorRef* t = find(name);
     if (!t) { err = "the projector has no tensor " + name; return nullptr; }
-    if (t->type != type || t->elems() != elems) {
+    // (Lapilli) llama.cpp also publishes each projector in F16: its tensors are given in the type the model reads
+    const bool f16 = t->type == 1 && (type == 0 || type == 30);
+    if ((t->type != type && !f16) || t->elems() != elems) {
         err = "tensor " + name + " has an unexpected type or size";
         return nullptr;
     }
-    return t;
+    return f16 ? as_type(*t, type) : t;
+}
+
+/// (Lapilli) The F16 tensor `t` as F32, exactly, or as BF16, to nearest with ties to even: the model's own BF16 values again
+/// wherever F16 holds them.
+const TensorRef* Mmproj::as_type(const TensorRef& t, uint32_t type) const {
+    auto& [ref, bytes] = from_f16_[{t.name, type}];
+    if (!bytes.empty()) return &ref;
+    const size_t n = (size_t) t.elems();
+    const uint16_t* h = (const uint16_t*) t.data;
+    bytes.resize(n * (type == 0 ? sizeof(float) : sizeof(uint16_t)));
+    if (type == 0) {
+        float* f = (float*) bytes.data();
+        for (size_t i = 0; i < n; ++i) f[i] = fp16_to_fp32(h[i]);
+    } else {
+        static const std::vector<uint16_t> bf16 = [] {
+            std::vector<uint16_t> v(1u << 16);
+            for (uint32_t i = 0; i < v.size(); ++i) {
+                const float f = fp16_to_fp32((uint16_t) i);
+                uint32_t u;
+                std::memcpy(&u, &f, sizeof u);
+                v[i] = (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            }
+            return v;
+        }();
+        uint16_t* b = (uint16_t*) bytes.data();
+        for (size_t i = 0; i < n; ++i) b[i] = bf16[h[i]];
+    }
+    ref = t;
+    ref.type = type;
+    ref.data = bytes.data();
+    ref.bytes = bytes.size();
+    return &ref;
 }
 
 }  // namespace basalt::vision

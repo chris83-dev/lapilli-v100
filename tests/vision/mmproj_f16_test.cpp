@@ -5,6 +5,7 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/vision/mmproj.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -137,6 +138,15 @@ int main() {
         check("a missing tensor is named", !mf.need("mm.3.weight", 30, 7, err) && err == "the projector has no tensor mm.3.weight");
         mf.release();
         check("once released, no tensor is left", mf.find("mm.1.weight") == nullptr);
+        // the same reader on another file of the same names: nothing of the first one is given again
+        std::reverse(own.begin(), own.end());
+        std::reverse(own_f16.begin(), own_f16.end());
+        Gguf g;
+        header(g);
+        g.tensor("mm.2.weight", 1, own_f16.data(), own_f16.size(), 2);
+        const bool again = g.write(kF16) && mf.open(basalt::core::FileRange(kF16), err, "deepseek41v");
+        const TensorRef* z = again ? mf.need("mm.2.weight", 30, (int64_t) own.size(), err) : nullptr;
+        check("opened on another file, that file's values", z && std::memcmp(z->data, own.data(), z->bytes) == 0);
     }
     std::remove(kF16);
     std::remove(kBf16);

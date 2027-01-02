@@ -8,7 +8,8 @@
   codes per 32 values), 2 MiB aligned.
 - `vision/mmproj`: present only when built with `--mmproj`; the engine and `basalt-vision --model FILE.basalt` read it in place.
   (Lapilli) The BF16 projector and the F16 one Unsloth publishes beside it both do: from v0.19 the engine reads the second's values
-  as BF16 as it loads it (v0.18 refused each picture: `tensor mm.2.weight has an unexpected type or size`).
+  as BF16 as it loads it (v0.18 refused each picture: `tensor mm.2.weight has an unexpected type or size`). Take the BF16 one if
+  you can choose: the F16 one is converted at each request with a picture, about a second and 0.7 GB of RAM more.
 - `dspark/gguf`: DeepSeek's DSpark drafter. Attach it to an existing pack without copying weights:
 
 ```sh

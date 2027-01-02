@@ -679,6 +679,13 @@ class ConvertTest(unittest.TestCase):
         other[1, 7] += 1.0
         changed = self.float_projections("changed.gguf", k=(other.view(np.uint32) >> 16).astype("<u2").tobytes())
         self.assertFalse(verify_pack.verify(pack, str(changed), workers=1), "the rows of another model")
+        near = self.floats["attn_k"].copy()
+        near.view(np.uint32)[0, int(np.argmin(np.abs(near[0])))] ^= 1 << 16      # the last bit of the smallest value
+        self.assertEqual(_ref_q8_0(near), _ref_q8_0(self.floats["attn_k"]))
+        almost = self.float_projections("near.gguf", k=(near.view(np.uint32) >> 16).astype("<u2").tobytes())
+        self.assertFalse(verify_pack.verify(pack, str(almost), workers=1), "another source that rounds to the same rows")
+        with mock.patch.object(type(S.QWEN), "rows_q8", lambda *a: False):
+            self.assertFalse(verify_pack.verify(pack, str(src), workers=1), "Q8_0 rows that no rule asks for")
 
         def rewritten(name, edit):
             w = ModelWriter(str(self.t / name))

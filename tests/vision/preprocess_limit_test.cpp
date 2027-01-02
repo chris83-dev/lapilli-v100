@@ -180,8 +180,38 @@ int main() {
     over_white(img, alpha);
     check(img.rgb == std::vector<uint8_t>({255, 255, 255, 0, 0, 0, 132, 137, 142, 255, 255, 255}), "a transparent picture over white");
     check(decode_image(one.data(), one.size(), img, err, kMaxImagePixels, &alpha) && alpha.empty(), "an RGB image has no alpha");
+    {
+        Image canvas;
+        ImageSizing as_is;
+        as_is.resize = false;
+        check(read_canvas(clear.data(), clear.size(), Geometry{}, as_is, canvas, err) &&
+                  canvas.rgb[0] == 255 && canvas.rgb[1] == 255 && canvas.rgb[2] == 255 &&
+                  canvas.rgb[6] == 132 && canvas.rgb[7] == 137 && canvas.rgb[8] == 142,
+              "the unresized canvas composites alpha over white");
+        check(read_canvas(clear.data(), clear.size(), Geometry{}, ImageSizing{}, canvas, err) &&
+                  canvas.rgb[0] == 255 && canvas.rgb[1] == 255 && canvas.rgb[2] == 255,
+              "the resized canvas composites alpha over white");
+    }
     over_white(img, alpha);
     check(img.rgb == std::vector<uint8_t>({255, 0, 0}), "a picture without alpha stays as it is");
+    // Without resizing a picture keeps its pixels and is filled to whole 32-pixel groups; one past the tokens is refused.
+    {
+        Image canvas;
+        ImageSizing as_is;
+        check(take_sizing("resize=0", as_is) && !as_is.resize, "resize=0 is read");
+        check(read_canvas(one.data(), one.size(), Geometry{}, as_is, canvas, err) && canvas.w == 32 && canvas.h == 32, "a 1x1 image fills one group");
+        bool red = canvas.rgb.size() == 32 * 32 * 3;
+        for (size_t i = 0; red && i < canvas.rgb.size(); ++i) red = canvas.rgb[i] == (i % 3 == 0 ? 255 : 0);
+        check(red, "the fill repeats the edge pixels");
+        Geometry none;
+        none.max_tokens = 0;
+        check(!read_canvas(one.data(), one.size(), none, as_is, canvas, err) && err.find("without resizing") != std::string::npos,
+              "an image past the token limit is refused, not scaled");
+        err.clear();
+        ImageSizing s;
+        check(!take_sizing("max_pixels=0", s) && !take_sizing("max_pixels=9x", s) && !take_sizing("resize=1", s) && s.standard(),
+              "a malformed sizing word is left alone");
+    }
 
     // Malformed GGUF projector files must be refused cleanly (no div-by-zero, wraparound OOB, or stack overflow).
     auto write_gguf = [](const std::string& path, const std::vector<uint8_t>& data) {

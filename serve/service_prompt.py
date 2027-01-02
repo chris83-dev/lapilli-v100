@@ -8,7 +8,7 @@ from pathlib import Path
 
 from serve.api.grammar import tool_grammar_enabled
 from serve.engine.errors import EngineStarting, ModelBusy
-from serve.frontend import (EFFORT_TIERS, VIDEO_SAMPLING, ToolsWithDeferred, effort_kwargs, forced_call, images_of,
+from serve.frontend import (EFFORT_TIERS, IMAGE_OPTIONS, VIDEO_SAMPLING, ToolsWithDeferred, effort_kwargs, forced_call, images_of,
                             mark_think_literals, media_of, unmark_think_literals)
 from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, replace_surrogates, room_error
 from serve.prompt_prefix_cache import PromptPrefixCache
@@ -34,6 +34,10 @@ OMITTED_VIDEO = "[video omitted: it could not be read]"
 class _DisabledTools:
     """Declarations kept in the prompt prefix on a turn that cannot call them."""
     declarations: list[dict]
+
+def _sizing_words(item: dict) -> str:
+    return "resize=0" if item.get("do_resize") is False else \
+        " ".join(f"{k}={item[k]}" for k in ("min_pixels", "max_pixels") if k in item)
 
 
 class ServicePrompt:
@@ -467,6 +471,19 @@ class ServicePrompt:
             _refuse_images("a system prompt cannot hold an image")
         if not all(images):
             _refuse_images(IMAGE_USAGE)
+        for item in media_of(messages):
+            if item["type"] != "image":
+                continue
+            lo, hi, resize = (item.get(k) for k in IMAGE_OPTIONS)
+            for name, n in (("min_pixels", lo), ("max_pixels", hi)):
+                if n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 0 < n < 1 << 63):
+                    _refuse_images(f"an image's {name} must be a whole number above 0, not {n!r}")
+            if resize is not None and not isinstance(resize, bool):
+                _refuse_images(f"an image's do_resize must be true or false, not {resize!r}")
+            if lo is not None and hi is not None and lo > hi:
+                _refuse_images(f"an image's min_pixels ({lo}) is above its max_pixels ({hi})")
+            if resize is False and (lo is not None or hi is not None):
+                _refuse_images("an image with do_resize false takes no min_pixels or max_pixels")
 
     def count_media_tokens(self, messages, tools, kwargs, force, image_access, media, continued=None):
         """Count even an over-context prompt. No generation will consume the embeddings."""
@@ -808,12 +825,13 @@ class ServicePrompt:
                     if getattr(self.vision, "in_engine", False) or self._vision_down():
                         self.ensure_loaded()
                     started = time.monotonic()
-                    if not videos:
+                    sizes = [_sizing_words(item) if item["type"] == "image" else "" for item in media]
+                    if not videos and not any(sizes):
                         self.embeddings.path, results = self.vision.encode(datas)
                     else:
-                        jobs = [(item["type"], data, None if item["type"] == "image" else
+                        jobs = [(item["type"], data, words or None if item["type"] == "image" else
                                  {"max_tokens": self.video_max_tokens, **{k: item[k] for k in VIDEO_SAMPLING if k in item}})
-                                for item, data in zip(media, datas)]
+                                for item, data, words in zip(media, datas, sizes)]
                         self.embeddings.path, results = self.vision.encode_media(jobs)
                     ms = (time.monotonic() - started) * 1000
             finally:

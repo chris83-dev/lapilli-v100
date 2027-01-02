@@ -36,8 +36,8 @@ import time
 import uuid
 
 from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS, REQUEST_KEY as LOGPROBS_KEY
-from serve.frontend import (IMAGE_PARTS, VIDEO_OPTIONS, VIDEO_PARTS, Event, _parts_of, effort_kwargs, place_late_system,
-                            stable_tool_order)
+from serve.frontend import (IMAGE_OPTIONS, IMAGE_PARTS, VIDEO_OPTIONS, VIDEO_PARTS, Event, _parts_of, effort_kwargs, place_late_system,
+                            size_images, stable_tool_order)
 from serve.util.text import read_json
 
 ENCRYPTED_PREFIX = "basalt.r1:"                   # our own reasoning replay strings; others' are ignored
@@ -108,7 +108,7 @@ def _content(content, param):
                 print("[server] error: an image part has no image_url", flush=True)
                 raise ResponsesError("only images given as image_url (a data: or http(s) URL) are supported; "
                                      "this server keeps no files", f"{param}[{j}]", "unsupported_parameter")
-            parts.append({"type": "input_image", "image_url": img})
+            parts.append({**{k: part[k] for k in IMAGE_OPTIONS if k in part}, "type": "input_image", "image_url": img})
         elif kind in VIDEO_PARTS:
             if not isinstance(part.get("video_url"), str) or not part["video_url"]:
                 raise ResponsesError("only videos given as video_url (a data: or http(s) URL) are supported; "
@@ -347,6 +347,7 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
         raise ResponsesError(f"no conversation remains after skipping unreadable {omitted}; "
                              "resend readable history or send a new message", "input", "unsupported_parameter")
     _order_tool_results(messages)
+    size_images(messages, req)
     # leading system/developer messages merge into one system message; later ones stay in their place
     lead = 0
     while lead < len(messages) and messages[lead]["role"] == "system" and isinstance(messages[lead]["content"], str):

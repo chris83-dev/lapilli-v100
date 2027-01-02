@@ -57,6 +57,8 @@ two on the DeepSeek Coder, Hy4-flash and Tinfield-1 ([benchmarks](../benchmarks.
 (Lapilli) The Drafting row is Basalt's too. On a V100 a Qwen4-35B-A3B pack with both drafters drafts with its MTP, on one card as on
 several; `--drafter dflash2` takes the block drafter ([drafting](qwen4-35b-a3b.md#drafting)).
 
+(Lapilli) OvisOCR2 and OvisOCR3, 0.8B OCR models, run on the `qwen35` architecture: [guide](ovisocr.md).
+
 GLM-5.3-Flash (`glm5next`) is KDA blocks with sparse-MLA between them and an expert tier of its own; what it
 answers and what it does not is on its [page](glm-5-3-flash.md), in
 [Not measured](glm-5-3-flash.md#not-measured) - including its number in the [BF16 gate](../precision/quality.md) next to

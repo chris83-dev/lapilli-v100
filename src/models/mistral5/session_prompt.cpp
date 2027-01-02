@@ -365,7 +365,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 }
 
 // ---- [vision] a picture's block of rows (vision.hpp): its [IMG] rows the encoder's, its breaks and end the tokens' own.
-model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+model::Result Session::encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing&, std::vector<float>& rows, int& n_rows,
                                     model::ImageGrid& grid) {
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "mistral5: started without --vision"};

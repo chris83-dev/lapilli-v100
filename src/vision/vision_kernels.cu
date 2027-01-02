@@ -3,6 +3,7 @@
 #include "attention.cuh"
 
 #include <cstdint>
+#include "basalt/kernels/mma884.cuh"
 #include "basalt/kernels/volta_compat.cuh"
 
 namespace basalt::vision {
@@ -36,6 +37,7 @@ __device__ __forceinline__ void patch_pos(int t, int gx, int& py, int& px) {
     px = (g % per) * 2 + (r & 1);
 }
 
+template <int E>   // the tower's width
 __global__ void embed_finish_k(float* x, const float* bias, const float* pos, int gx, int gy) {
     const int t = blockIdx.x, S = 48;
     int py, px, x0, x1, y0, y1;
@@ -51,19 +53,20 @@ __global__ void embed_finish_k(float* x, const float* bias, const float* pos, in
     }
 }
 
+template <int P>   // rotary pairs a head: half its width
 __global__ void rope_table_k(float* tab, int n, int gx) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n) return;
     int py, px;
     patch_pos(t, gx, py, px);
-    const float ts = powf(10000.0f, -2.0f / 36);
+    const float ts = powf(10000.0f, -2.0f / P);
     float th = (float) py;
-    for (int j = 0; j < 36; ++j) {
-        if (j == 18) th = (float) px;
+    for (int j = 0; j < P; ++j) {
+        if (j == P / 2) th = (float) px;
         float s, c;
         sincosf(th, &s, &c);
-        tab[((size_t) t * 36 + j) * 2] = c;
-        tab[((size_t) t * 36 + j) * 2 + 1] = s;
+        tab[((size_t) t * P + j) * 2] = c;
+        tab[((size_t) t * P + j) * 2 + 1] = s;
         th *= ts;
     }
 }
@@ -97,18 +100,20 @@ __global__ void layernorm_k(float* x, const float* w, const float* b, __nv_bfloa
     }
 }
 
-// one block a token: the 16 x 2 x 36 rotary pairs of q and k, then v
+// one block a token: the rotary pairs of q and k (H heads of D / 2 pairs), then v
+template <int E, int H, int D, int DP>
 __global__ void qkv_epilogue_k(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n) {
+    constexpr int P = D / 2;
     const int t = blockIdx.x;
     const float* r = g + (size_t) t * 3 * E;
-    for (int i = threadIdx.x; i < 2 * H * 36; i += blockDim.x) {
-        const int part = i / (H * 36), rem = i % (H * 36), hd = rem / 36, j = rem % 36;
+    for (int i = threadIdx.x; i < 2 * H * P; i += blockDim.x) {
+        const int part = i / (H * P), rem = i % (H * P), hd = rem / P, j = rem % P;
         const int base = part * E + hd * D;
-        const float a = r[base + j] + bias[base + j], b = r[base + j + 36] + bias[base + j + 36];
-        const float c = rope[((size_t) t * 36 + j) * 2], s = rope[((size_t) t * 36 + j) * 2 + 1];
+        const float a = r[base + j] + bias[base + j], b = r[base + j + P] + bias[base + j + P];
+        const float c = rope[((size_t) t * P + j) * 2], s = rope[((size_t) t * P + j) * 2 + 1];
         __half* dst = (part == 0 ? q : k) + ((size_t) hd * n + t) * DP;
         dst[j] = __float2half_rn(a * c - b * s);
-        dst[j + 36] = __float2half_rn(a * s + b * c);
+        dst[j + P] = __float2half_rn(a * s + b * c);
     }
     for (int i = threadIdx.x; i < H * D; i += blockDim.x) {
         const int hd = i / D, d = i % D;
@@ -117,11 +122,144 @@ __global__ void qkv_epilogue_k(const float* g, const float* bias, const float* r
 }
 
 template <int HD, int HDP>
-__global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q, const __half* __restrict__ K,
-                                                    const __half* __restrict__ V, __nv_bfloat16* __restrict__ O, int n,
-                                                    int q_begin, int q_end, float scale_log2) {
+__global__ void __launch_bounds__(128) shared_attention_k(const __half* __restrict__ Q, const __half* __restrict__ K,
+                                                          const __half* __restrict__ V, __nv_bfloat16* __restrict__ O, int n,
+                                                          int q_begin, int q_end, float scale_log2) {
     const int q0 = q_begin + blockIdx.x * attention::BQ;
     attention::run<HD, HDP>(Q, K, V, O, n, H, blockIdx.y, q0, q_end, 0, n, q_begin, scale_log2);
+}
+
+// flash attention on tensor cores (m8n8k4, fp16 in, fp32 accumulate), queries [q_begin, q_end) over all n keys.
+// each warp's RB independent eight-query fragments share K and V loads; P passes through shared memory into the A layout.
+template <int HD, int HDP, int HEADS, int RB, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) attention_k(
+        const __half* __restrict__ Q, const __half* __restrict__ K, const __half* __restrict__ V,
+        __nv_bfloat16* __restrict__ O, int n, int q_begin, int q_end, float scale_log2) {
+    using basalt::kernels::mma884;
+    using basalt::kernels::mma884_rr;
+    static_assert(HDP % 8 == 0, "attention fragments require an eight-half aligned stride");
+    static_assert(RB == 1 || HDP % 32 == 0, "multiple row blocks require full value fragments");
+    constexpr int BK = 32, LD = HDP + 8, PLD = BK + 8, KS = HDP / 4, NDT = (HD + 31) / 32;
+    constexpr int OW = HEADS * HD, THREADS = WARPS * 32;
+    __shared__ __align__(16) __half sK[BK * LD], sV[BK * LD], sP[WARPS][RB * 8][PLD];
+    const int h = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int q0 = q_begin + blockIdx.x * (WARPS * RB * 8) + warp * RB * 8;
+    const int ab = basalt::kernels::mma884_ab_index(lane), p = (lane >> 2) & 3;
+    const int r0 = (lane & 1) + 4 * (lane >> 4);   // this lane's accumulator rows: r0 and r0 + 2
+    const __half* Qh = Q + (size_t) h * n * HDP;
+    const __half* Kh = K + (size_t) h * n * HDP;
+    const __half* Vh = V + (size_t) h * n * HDP;
+    uint2 qa[RB][KS];
+#pragma unroll
+    for (int rb = 0; rb < RB; ++rb)
+#pragma unroll
+        for (int kk = 0; kk < KS; ++kk) {
+            const int q = q0 + rb * 8 + ab;
+            qa[rb][kk] = q < q_end ? *reinterpret_cast<const uint2*>(Qh + (size_t) q * HDP + kk * 4)
+                                    : make_uint2(0u, 0u);
+        }
+    float o[RB][NDT][8] = {};
+    float m[RB][2], l[RB][2] = {};
+#pragma unroll
+    for (int rb = 0; rb < RB; ++rb) m[rb][0] = m[rb][1] = -INFINITY;
+    for (int k0 = 0; k0 < n; k0 += BK) {
+        __syncthreads();
+        for (int i = tid; i < BK * (HDP / 8); i += THREADS) {
+            const int r = i / (HDP / 8), c = i % (HDP / 8);
+            const bool ok = k0 + r < n;
+            const size_t src = (size_t) (k0 + r) * HDP + c * 8;
+            *reinterpret_cast<uint4*>(&sK[r * LD + c * 8]) = ok ? *reinterpret_cast<const uint4*>(Kh + src) : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sV[r * LD + c * 8]) = ok ? *reinterpret_cast<const uint4*>(Vh + src) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+        // S = Q K^T: quad pair p covers keys 8p..8p+7; this lane's B column is key 8p+ab
+        float s[RB][8] = {};
+        const __half* kr = &sK[(8 * p + ab) * LD];
+#pragma unroll
+        for (int kk = 0; kk < KS; ++kk) {
+            const uint2 b = *reinterpret_cast<const uint2*>(kr + kk * 4);
+#pragma unroll
+            for (int rb = 0; rb < RB; ++rb) mma884(s[rb], qa[rb][kk].x, qa[rb][kk].y, b.x, b.y);
+        }
+#pragma unroll
+        for (int rb = 0; rb < RB; ++rb) {
+            float mx[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int col = basalt::kernels::mma884_c_col(lane, i) + 8 * p;
+                s[rb][i] = k0 + col < n ? s[rb][i] * scale_log2 : -INFINITY;
+                mx[(i >> 1) & 1] = fmaxf(mx[(i >> 1) & 1], s[rb][i]);
+            }
+            float al[2], sum[2] = {0.f, 0.f};
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                for (int x = 2; x <= 8; x <<= 1) mx[j] = fmaxf(mx[j], __shfl_xor_sync(0xffffffffu, mx[j], x));
+                const float mn = fmaxf(m[rb][j], mx[j]);
+                al[j] = exp2f(m[rb][j] - mn);
+                m[rb][j] = mn;
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int j = (i >> 1) & 1;
+                s[rb][i] = exp2f(s[rb][i] - m[rb][j]);
+                sum[j] += s[rb][i];
+                sP[warp][rb * 8 + r0 + 2 * j][basalt::kernels::mma884_c_col(lane, i) + 8 * p] = __float2half_rn(s[rb][i]);
+            }
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                for (int x = 2; x <= 8; x <<= 1) sum[j] += __shfl_xor_sync(0xffffffffu, sum[j], x);
+                l[rb][j] = l[rb][j] * al[j] + sum[j];
+            }
+#pragma unroll
+            for (int dt = 0; dt < NDT; ++dt)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[rb][dt][i] *= al[(i >> 1) & 1];
+        }
+        __syncwarp();
+        // O += P V: A is row ab of P with four keys per step; B holds this lane's key and four output dimensions
+        if constexpr (RB == 1) {
+#pragma unroll
+            for (int kk = 0; kk < BK / 4; ++kk) {
+                const uint2 a = *reinterpret_cast<const uint2*>(&sP[warp][ab][kk * 4]);
+#pragma unroll
+                for (int dt = 0; dt < NDT; ++dt) {
+                    const int d = 8 * (4 * dt + p) + 4 * (lane >> 4);
+                    const uint2 b = d < HDP ? *reinterpret_cast<const uint2*>(&sV[(4 * kk + (lane & 3)) * LD + d]) : make_uint2(0u, 0u);
+                    mma884_rr(o[0][dt], a.x, a.y, b.x, b.y);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int kk = 0; kk < BK / 4; ++kk) {
+#pragma unroll
+                for (int dt = 0; dt < NDT; ++dt) {
+                    const int d = 8 * (4 * dt + p) + 4 * (lane >> 4);
+                    const uint2 b = *reinterpret_cast<const uint2*>(&sV[(4 * kk + (lane & 3)) * LD + d]);
+#pragma unroll
+                    for (int rb = 0; rb < RB; ++rb) {
+                        const uint2 a = *reinterpret_cast<const uint2*>(&sP[warp][rb * 8 + ab][kk * 4]);
+                        mma884_rr(o[rb][dt], a.x, a.y, b.x, b.y);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int rb = 0; rb < RB; ++rb) {
+        const float inv[2] = {1.0f / l[rb][0], 1.0f / l[rb][1]};
+#pragma unroll
+        for (int dt = 0; dt < NDT; ++dt)
+#pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                const int j = (i >> 1) & 1, q = q0 + rb * 8 + r0 + 2 * j;
+                const int d = 8 * (4 * dt + p) + basalt::kernels::mma884_c_col(lane, i);
+                if (q < q_end && d < HD)
+                    *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (q - q_begin) * OW + h * HD + d]) =
+                        __floats2bfloat162_rn(o[rb][dt][i] * inv[j], o[rb][dt][i + 1] * inv[j]);
+            }
+    }
 }
 
 __global__ void bias_residual_k(float* x, const float* g, const float* bias, size_t total, int cols) {
@@ -311,6 +449,13 @@ __global__ void to_bf16_k(const float* x, __nv_bfloat16* y, size_t count) {
     if (i < count) y[i] = __float2bfloat16_rn(x[i]);
 }
 
+__global__ void bf16_to_f16_k(__nv_bfloat16* p, size_t count) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const __half h = __float2half_rn(fminf(fmaxf(__bfloat162float(p[i]), -65504.f), 65504.f));
+    reinterpret_cast<__half*>(p)[i] = h;
+}
+
 // ---- the pooled tower -------------------------------------------------------------------------------------------------
 constexpr int PPAIRS = 36, PHALF = 18;   // rotated pairs a head, and a half's (one axis)
 
@@ -445,25 +590,37 @@ inline unsigned blocks(size_t total, int per) { return (unsigned) ((total + per 
 
 }  // namespace
 
-void launch_embed_finish(float* x, const float* bias, const float* pos_table, int n, int gx, int gy, cudaStream_t s) {
-    embed_finish_k<<<n, 128, 0, s>>>(x, bias, pos_table, gx, gy);
+void launch_embed_finish(float* x, const float* bias, const float* pos_table, int n, int gx, int gy, cudaStream_t s, int width) {
+    if (width == 768) embed_finish_k<768><<<n, 128, 0, s>>>(x, bias, pos_table, gx, gy);
+    else embed_finish_k<E><<<n, 128, 0, s>>>(x, bias, pos_table, gx, gy);
 }
-void launch_rope_table(float* tab, int n, int gx, cudaStream_t s) { rope_table_k<<<blocks(n, 128), 128, 0, s>>>(tab, n, gx); }
+void launch_rope_table(float* tab, int n, int gx, cudaStream_t s, int pairs) {
+    if (pairs == 32) rope_table_k<32><<<blocks(n, 128), 128, 0, s>>>(tab, n, gx);
+    else rope_table_k<D / 2><<<blocks(n, 128), 128, 0, s>>>(tab, n, gx);
+}
 void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloat16* y, int n, int cols, float eps,
                       cudaStream_t s) {
     float* xm = const_cast<float*>(x);   // read only: the in-place form is the other instance
     if (cols == 1024) layernorm_k<1024, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
+    else if (cols == 768) layernorm_k<768, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
     else layernorm_k<E, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
 }
 void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n,
-                         cudaStream_t s) {
-    qkv_epilogue_k<<<n, 256, 0, s>>>(g, bias, rope, q, k, v, n);
+                         cudaStream_t s, int width) {
+    if (width == 768) qkv_epilogue_k<768, 12, 64, 64><<<n, 256, 0, s>>>(g, bias, rope, q, k, v, n);
+    else qkv_epilogue_k<E, H, D, DP><<<n, 256, 0, s>>>(g, bias, rope, q, k, v, n);
 }
 void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin, int q_end,
-                      int head_dim, float scale_log2, cudaStream_t s) {
-    const dim3 grid(blocks((size_t) (q_end - q_begin), attention::BQ), H);
-    if (head_dim == 64) attention_k<64, 64><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
-    else attention_k<D, DP><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+                      int head_dim, float scale_log2, cudaStream_t s, int heads) {
+    if (head_dim == 64 && heads == 12) {
+        constexpr int warps = 4, row_blocks = 2;
+        const dim3 grid(blocks((size_t) (q_end - q_begin), warps * row_blocks * 8), heads);
+        attention_k<64, 64, 12, row_blocks, warps><<<grid, warps * 32, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+    } else {
+        const dim3 grid(blocks((size_t) (q_end - q_begin), attention::BQ), H);
+        if (head_dim == 64) shared_attention_k<64, 64><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+        else shared_attention_k<D, DP><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+    }
 }
 void launch_bias_residual(float* x, const float* g, const float* bias, int n, int cols, cudaStream_t s) {
     bias_residual_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(x, g, bias, (size_t) n * cols, cols);
@@ -517,6 +674,9 @@ void launch_bias_scale_residual(float* x, const float* g, const float* bias, con
 }
 void launch_to_bf16(const float* x, __nv_bfloat16* y, size_t count, cudaStream_t s) {
     if (count > 0) to_bf16_k<<<blocks(count, 256), 256, 0, s>>>(x, y, count);
+}
+void launch_bf16_to_f16(__nv_bfloat16* p, size_t count, cudaStream_t s) {
+    if (count > 0) bf16_to_f16_k<<<blocks(count, 256), 256, 0, s>>>(p, count);
 }
 
 void launch_pool_patch_rows(const uint8_t* rgb, int w, int gx, int k, __nv_bfloat16* rows, int n, cudaStream_t s) {

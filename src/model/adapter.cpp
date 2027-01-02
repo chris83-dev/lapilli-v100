@@ -149,8 +149,9 @@ uint64_t ModelSession::prompt_preempt_wanted(int64_t positions, int64_t prompt_t
 
 std::string ModelSession::take_vram_line() { return {}; }
 
-Result ModelSession::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) {
-    (void) data; (void) bytes; (void) rows; (void) n_rows; (void) grid;
+Result ModelSession::encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing& sizing,
+                                  std::vector<float>& rows, int& n_rows, ImageGrid& grid) {
+    (void) data; (void) bytes; (void) sizing; (void) rows; (void) n_rows; (void) grid;
     return {Status::NotImplemented, "this model takes no images"};
 }
 

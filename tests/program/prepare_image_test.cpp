@@ -7,6 +7,7 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/vision/preprocess.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -95,7 +96,7 @@ struct FakeSession final : basalt::model::ModelSession {
             std::vector<float> rows;
             int n = 0;
             basalt::model::ImageGrid grid;
-            (void) encode_image(nullptr, 0, rows, n, grid);
+            (void) encode_image(nullptr, 0, {}, rows, n, grid);
             if (!group(rows, n)) return {basalt::model::Status::Error, "the video's rows could not be written"};
             times.push_back((double) groups);
         }
@@ -181,7 +182,7 @@ struct FakeSession final : basalt::model::ModelSession {
         if (throw_image_begin) throw ImageError{};
     }
     void images_done() override { ++image_dones; }
-    basalt::model::Result encode_image(const uint8_t*, size_t, std::vector<float>& rows, int& n_rows,
+    basalt::model::Result encode_image(const uint8_t*, size_t, const basalt::vision::ImageSizing&, std::vector<float>& rows, int& n_rows,
                                        basalt::model::ImageGrid& grid) override {
         ++image_encodes;
         if (image_encodes == 2 && stopped_in_second) stopped_in_second->enc_stop = true;

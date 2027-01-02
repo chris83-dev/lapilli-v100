@@ -412,13 +412,13 @@ int main() {
         // here is a solo window's split path with its gates in the recurrence or apart, then the batch path against the solo
         // windows of its segments (one-row segments beside longer ones: each row count's kernel, each width's)
         cudaStreamCreate(&S0);
-        for (const Geo& g : {Geo{5120, 16, 48}, Geo{2048, 16, 32}})
+        for (const Geo& g : {Geo{5120, 16, 48}, Geo{2048, 16, 32}, Geo{1024, 16, 16}})
             for (int T : {1, 2, 3, 4, 5, 8, 12, 16}) run_solo(g, T, GdnGate::Sigmoid);
         run_solo(Geo{5120, 16, 48}, 7, GdnGate::Silu);
         for (const Geo& g : {Geo{5120, 16, 48}, Geo{3072, 16, 64}, Geo{2560, 16, 32}, Geo{2048, 16, 32}}) check_added(g.n_embd, g.h_v);
         const std::vector<std::vector<int>> mixes = {{1}, {2}, {1, 1, 1, 1}, {1, 3}, {4, 4, 4}, {1, 5}, {3, 1, 8},
                                                      {16, 1}, {1, 16, 2}, {9, 7}};
-        for (const Geo& g : {Geo{5120, 16, 48}, Geo{2048, 16, 32}, Geo{2560, 16, 32}})
+        for (const Geo& g : {Geo{5120, 16, 48}, Geo{2048, 16, 32}, Geo{2560, 16, 32}, Geo{1024, 16, 16}})
             for (const auto& m : mixes) run_seg_split(g, m, GdnGate::Sigmoid);
         run_seg_split(Geo{5120, 16, 48}, {1, 7, 2}, GdnGate::Silu);
         std::printf("%s\n", fails ? "FAIL" : "PASS");

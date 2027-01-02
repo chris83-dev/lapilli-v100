@@ -135,9 +135,15 @@ class Plan:
         for k in ("num_experts", "hc_count") if self.DENSE else ("hc_count",):
             if k in tc:
                 raise S.ConvertError(f"config.json: {k} is not a dense qwen3_5 field")
+        if self.DENSE and int(tc["linear_num_value_heads"]) == 16:
+            self.V_HEADS = 16             # Qwen3.5-0.8B
         if int(tc["linear_num_key_heads"]) != S.GDN_K_HEADS or int(tc["linear_num_value_heads"]) != self.V_HEADS \
                 or int(tc["linear_key_head_dim"]) != S.GDN_HEAD or int(tc["linear_value_head_dim"]) != S.GDN_HEAD:
             raise S.ConvertError("the GDN head geometry differs from the GGUF head order this converter knows")
+        # A dense BF16 checkpoint's projections and head become Q8_0.
+        plain = self.plain = self.DENSE and not any(t[2] in ("U8", "F8_E4M3") for t in ck.t.values())
+        if plain and not any(k.startswith("mtp.") for k in ck.t):
+            tc["mtp_num_hidden_layers"] = 0   # OvisOCR2's config declares a drafter its BF16 release does not ship
         self.tensors: dict[str, Tensor] = {}
         # NVFP4 tensor -> (its tensor-scale source, True when that holds the reciprocal: compressed-tensors'
         # weight_global_scale, Model Optimizer's weight_scale_2 is the scale); F8 tensor -> (its weight_scale, False)
@@ -170,6 +176,8 @@ class Plan:
                 form = "F8"           # FP8 projections keep their codes and scale
             if form == "Q8" and packed and not mm:
                 form = "FP4"          # NVFP4 projections keep their codes and scales
+            if plain and form == "FP4" and dt == "BF16" and not (gname == "output.weight" and head):
+                form = "Q8"
             if gname == "output.weight" and form == "FP4" and dt == "BF16":
                 form = "FP4Q" if head == "nvfp4" else "F8Q"   # a BF16 head: rounded once to FP8 rows or NVFP4
             elif gname == "output.weight" and head == "fp8":
@@ -217,13 +225,20 @@ class Plan:
             if dt == "F8_E4M3":
                 ck.need(k[:-len(".weight")] + ".weight_scale", "F32", ())
                 self.scales[gname] = (k[:-len(".weight")] + ".weight_scale", False)
+        embed = "model.language_model.embed_tokens.weight"
+        if plain and "output.weight" not in self.tensors and tc.get("tie_word_embeddings") and embed in ck.t:
+            _, _, dt, shape, _ = ck.t[embed]     # a tied head: the embedding's rows as Q8_0
+            if dt != "BF16" or shape[1] % 32:
+                raise S.ConvertError(f"{embed}: a tied head of {dt} rows {shape} cannot be Q8_0")
+            self.tensors["output.weight"] = Tensor("output.weight", "Q8", embed, "id", [shape[1], shape[0]])
         if unknown:
             raise S.ConvertError("checkpoint tensors with no GGUF counterpart: " + ", ".join(unknown[:8]))
         self._check_complete(tc)
 
     def _check_complete(self, tc):
         n_layers, kinds = int(tc["num_hidden_layers"]), tc["layer_types"]
-        need = [r[0] for r in self.GLOBALS.values()]
+        mtp = int(tc.get("mtp_num_hidden_layers", 0))
+        need = [r[0] for r in self.GLOBALS.values() if mtp or not r[0].startswith("mtp.")]
         for l in range(n_layers):
             if kinds[l] not in ("linear_attention", "full_attention"):
                 raise S.ConvertError(f"config.json: layer {l} is {kinds[l]}")
@@ -232,7 +247,7 @@ class Plan:
                 if part == "linear_attn" and kinds[l] != "linear_attention" or part == "self_attn" and kinds[l] != "full_attention":
                     continue
                 need.append(f"blk.{l}.{rule[0]}")
-        if int(tc.get("mtp_num_hidden_layers", 0)) == 1:
+        if mtp == 1:
             need += [f"mtp.{r[0]}" for k, r in self.RULES.items() if not k.startswith("linear_attn")]
         missing = [n for n in need if n not in self.tensors]
         if missing:
@@ -612,6 +627,9 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
                     ("clip.vision.attention.layer_norm_epsilon", 1e-6, "f32"),
                     ("clip.vision.spatial_merge_size", int(vc["spatial_merge_size"]), "u32")):
         w.add(k, v, t)
+    plain = "num_experts" not in ck.text and not any(t[2] in ("U8", "F8_E4M3") for t in ck.t.values())
+    if plain and "longest_edge" in pp.get("size", {}):
+        w.add("clip.vision.image_max_pixels", int(pp["size"]["longest_edge"]), "u32")
     w.add("clip.vision.image_mean", [float(x) for x in pp["image_mean"]], "array:f32")
     w.add("clip.vision.image_std", [float(x) for x in pp["image_std"]], "array:f32")
     if vc.get("hidden_act") != "gelu_pytorch_tanh" or int(vc["temporal_patch_size"]) != 2:
@@ -834,11 +852,11 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     try:
-        ck = C.Checkpoint(a.checkpoint)
+        ck = C.Checkpoint(a.checkpoint, single=(pathlib.Path(a.checkpoint) / "model.safetensors").is_file())
         plan = plan_cls(ck, getattr(a, "head", None))
         bm = C.front_matter(ck.dir / "README.md").get("base_model")
         base = (bm if isinstance(bm, str) else bm[0]) if bm else "Qwen3.5"
-        name = a.name or base.split("/")[-1] + " NVFP4"
+        name = a.name or base.split("/")[-1] + (" Q8_0" if plan.plain else " NVFP4")
         kv = plan.make_kv(name)
         drafter = Drafter(a.drafter, ck) if getattr(a, "drafter", None) else None
         if drafter:

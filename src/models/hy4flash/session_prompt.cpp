@@ -367,7 +367,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 // The Engram of an image row: llama.cpp's hy-v4-flash treats an embedding position as a token that cannot be hashed, so its own
 // contribution is masked (valid 0) and, to the rows after it, it is a padded history entry. The history therefore holds -1 for
 // an image row, which engram_ids reads as "no n-gram" on both counts.
-model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+model::Result Session::encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing&, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
     const core::OnDevice on(m_.device());
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "hy4flash: started without --vision"};

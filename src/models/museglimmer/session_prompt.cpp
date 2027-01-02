@@ -168,7 +168,7 @@ model::Result Session::lend_encoder() {
     return {};
 }
 
-model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+model::Result Session::encode_image(const uint8_t* data, size_t bytes, const basalt::vision::ImageSizing&, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
     if (model::Result r = lend_encoder(); !r.ok()) return r;
     std::string err;
     grid = {};

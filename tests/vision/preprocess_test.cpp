@@ -53,13 +53,49 @@ int main() {
                 ++failures;
             }
         }
-        // the processor's fused rescale and normalise: (v - 127.5) / 127.5
+        // a request's own limits, exact pixels as in smart_resize (grids from transformers 5.27.1); the model's maximum caps them
+        struct Sized { int w, h; int64_t lo, hi; int ow, oh; };
+        const Sized sized[] = {{2550, 3300, 0, 1000000, 864, 1120}, {2550, 3300, 0, 2000000, 1216, 1600}, {2481, 3508, 0, 3000000, 1440, 2048},
+                               {1275, 1650, 0, 500000, 608, 800}, {3300, 2550, 0, 8000000, 3200, 2464}, {640, 480, 1500000, 0, 1440, 1088}};
+        Geometry ocr;
+        ocr.max_tokens = 16384;
+        for (const Sized& c : sized) {
+            const Size got = fit_size(c.w, c.h, ocr, {c.lo, c.hi});
+            if (got.w != c.ow || got.h != c.oh) {
+                std::fprintf(stderr, "FAIL fit_size %dx%d within %lld..%lld pixels: %dx%d, want %dx%d\n", c.w, c.h, (long long) c.lo,
+                             (long long) c.hi, got.w, got.h, c.ow, c.oh);
+                ++failures;
+            }
+        }
+        if (!(fit_size(9000, 9000, Geometry{}, {0, 1ll << 40}) == fit_size(9000, 9000, Geometry{})) ||
+            !(fit_size(900, 900, Geometry{}, {0, 1}) == Size{32, 32})) {
+            std::fprintf(stderr, "FAIL fit_size: a request's maximum past the model's, or below one token\n");
+            ++failures;
+        }
+        // Non-cell-aligned pixel bounds remain hard caps.
+        const Geometry bounded{16, 2, 0, 64};
+        const Sized bounds[] = {
+            {100, 100, 0, 7000, 64, 64},
+            {32, 32, 5000, 0, 96, 96},
+            {32, 32, 1000000, 0, 256, 256},
+            {32, 32, 5000, 6000, 64, 64},
+            {100, 100, 0, 1, 32, 32},
+            {1000, 1000, 0, 1000000, 256, 256},
+        };
+        for (const Sized& c : bounds) {
+            const Size got = fit_size(c.w, c.h, bounded, {c.lo, c.hi});
+            if (got.w != c.ow || got.h != c.oh) {
+                std::fprintf(stderr, "FAIL fit_size %dx%d within %lld..%lld pixels: %dx%d, want %dx%d\n",
+                             c.w, c.h, (long long) c.lo, (long long) c.hi, got.w, got.h, c.ow, c.oh);
+                ++failures;
+            }
+        }
+        // the processor's fused rescale and normalise, (v - 127.5) / 127.5, with one-pixel patches
         Image px{2, 1, {0, 128, 255, 255, 1, 127}};
-        std::vector<float> planar;
-        normalize_planar(px, planar);
-        if (planar.size() != 6 || planar[0] != -1.0f || planar[1] != 1.0f || planar[2] != (128.0f - 127.5f) / 127.5f ||
-            planar[3] != (1.0f - 127.5f) / 127.5f || planar[4] != 1.0f || planar[5] != (127.0f - 127.5f) / 127.5f) {
-            std::fprintf(stderr, "FAIL normalize_planar: not (v - 127.5) / 127.5\n");
+        std::vector<float> patches;
+        patchify(px, Geometry{1, 1, 1, 4096}, patches);
+        if (patches != std::vector<float>{-1.0f, (128.0f - 127.5f) / 127.5f, 1.0f, 1.0f, (1.0f - 127.5f) / 127.5f, (127.0f - 127.5f) / 127.5f}) {
+            std::fprintf(stderr, "FAIL patchify: not (v - 127.5) / 127.5\n");
             ++failures;
         }
     }
@@ -222,6 +258,10 @@ int main() {
             {97, 211, 289, 83, "upx_downy"},
             {613, 43, 197, 91, "downx_upy"},
             {1200, 17, 2, 17, "horiz_heap_tile"},
+            // past the threading grain: the rows split across workers
+            {2001, 1503, 997, 901, "threads_2d"},
+            {1501, 1003, 701, 1003, "threads_horiz"},
+            {1003, 1501, 1003, 701, "threads_vert"},
         };
 
         bool saw_clamped_zero = false, saw_clamped_255 = false;

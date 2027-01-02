@@ -45,9 +45,8 @@ int main(int argc, char** argv) {
     const Geometry g;
     const Size sz = fit_size(img.w, img.h, g);
     const Image canvas = to_canvas(img, sz);
-    std::vector<float> planar, patches;
-    normalize_planar(canvas, planar);
-    patchify(planar, sz, g, patches);
+    std::vector<float> patches;
+    patchify(canvas, g, patches);
     std::printf("image %dx%d -> canvas %dx%d, %d tokens\n", img.w, img.h, sz.w, sz.h, sz.w / 32 * (sz.h / 32));
     CpuEncoder enc;
     if (!enc.init(mp, threads, bf16, true, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }

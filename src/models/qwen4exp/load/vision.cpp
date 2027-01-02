@@ -234,9 +234,8 @@ int vision(Context& context) {
         const basalt::vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
         const basalt::vision::Geometry geo = vision_geometry();
         const basalt::vision::Size sz = basalt::vision::fit_size(gray.w, gray.h, geo);
-        std::vector<float> planar, patches, out;
-        basalt::vision::normalize_planar(basalt::vision::to_canvas(gray, sz), planar);
-        basalt::vision::patchify(planar, sz, geo, patches);
+        std::vector<float> patches, out;
+        basalt::vision::patchify(basalt::vision::to_canvas(gray, sz), geo, patches);
         const bool warm = vis_enc.encode(patches, sz, out);
         vis_enc.detach();
         cudaFree(tmp);

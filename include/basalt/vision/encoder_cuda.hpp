@@ -1,8 +1,8 @@
 // basalt/vision/encoder_cuda.hpp - the vision encoder on one CUDA device.
 //
-// BF16 weights stay on the device as stored; the activations between the products are fp32 (the residual stream) or
-// bf16 (the product inputs), attention runs on fp16 tensor cores with fp32 softmax state.  Work buffers are sized
-// for `max_tokens` merged tokens at init, so no allocation happens after the encoder is ready.
+// Product weights use bf16 for 16-head towers and fp16 for the 12-head tower. The residual stream is fp32; product
+// inputs are bf16 before any conversion, and attention uses fp16 tensor cores with fp32 softmax state. Work buffers are
+// sized for `max_tokens` merged tokens at init, so no allocation happens after the encoder is ready.
 #pragma once
 
 #include <memory>

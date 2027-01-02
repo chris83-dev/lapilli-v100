@@ -5,6 +5,9 @@ inline bool CudaEncoder::Impl::stage(const Mmproj& m, bool pinned, std::string& 
     streamable = false;
     layerwise = false;
     const Hparams& h = m.hp();
+    E = 1152; F = 4304; D = 72; DP = 80; PV = 768; H = 16; patch = 16;
+    hy4 = false;
+    fp16_products = false;
     cls = m.find("v.class_embd") != nullptr;
     pool = m.find("mm.input_projection.weight") != nullptr;
     K = pool ? h.merge : 2;
@@ -20,11 +23,14 @@ inline bool CudaEncoder::Impl::stage(const Mmproj& m, bool pinned, std::string& 
             norm.mean[c] = h.mean[c];
             norm.std[c] = h.std[c];
         }
+    } else if (!pool && m.projector() != "hy_v4_flash" && h.embd == 768) {
+        E = 768; F = 3072; H = 12; D = 64; DP = 64;
     }
     if (h.embd != E || h.heads != H || h.ffn != F || h.patch != patch || h.merge != K || h.layers < 1) {
         e = "unexpected projector hyper-parameters";
         return false;
     }
+    fp16_products = H == 12;
     if (cls) return stage_cls(m, pinned, e);
     if (pool) return stage_pool(m, pinned, e);
     hy4 = m.projector() == "hy_v4_flash";
@@ -132,6 +138,25 @@ inline bool CudaEncoder::Impl::stage(const Mmproj& m, bool pinned, std::string& 
         b16(y.wup, p + "ffn_up.weight", (int64_t) F * E); b16(y.wdown, p + "ffn_down.weight", (int64_t) E * F);
     }
     if (!ok) { e = er; release_image(); return false; }
+    if (fp16_products) {
+        auto f16 = [&](size_t off, size_t count) {
+            uint16_t* p = (uint16_t*) (image + off);
+            for (size_t i = 0; i < count; ++i) {
+                const float v = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(p + i));
+                const __half h = __float2half_rn(std::fmin(std::fmax(v, -65504.f), 65504.f));
+                std::memcpy(p + i, &h, sizeof h);
+            }
+        };
+        const size_t e2 = (size_t) E * E;
+        for (const LayerOff& y : LO) {
+            f16(y.wqkv, 3 * e2);
+            f16(y.wo, e2);
+            f16(y.wup, (size_t) F * E);
+            f16(y.wdown, (size_t) E * F);
+        }
+        f16(o_wm0, 16 * e2);
+        f16(o_wm2, (size_t) 4 * E * proj);
+    }
     return true;
 }
 

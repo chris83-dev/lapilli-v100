@@ -228,7 +228,7 @@ public:
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     model::Result copy_logits(int row, float* out) override;
     // session_prompt.cpp
-    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid&) override;
+    model::Result encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing&, std::vector<float>& rows, int& n_rows, model::ImageGrid&) override;
     void images_done() override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                      const model::PrefillCallbacks&) override;

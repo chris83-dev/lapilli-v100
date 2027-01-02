@@ -1,6 +1,7 @@
 #pragma once
 
 #include "basalt/model/adapter.hpp"
+#include "basalt/vision/preprocess.hpp"
 
 namespace basalt::model {
 
@@ -20,8 +21,9 @@ inline Result try_encode_image_pair(ModelSession& session, ImageBytes first_in, 
     }
 }
 
-inline Result encode_image_serial(ModelSession& session, ImageBytes input, ImageEncoding& output) {
-    return session.encode_image(input.data, input.bytes, output.rows, output.n_rows, output.grid);
+inline Result encode_image_serial(ModelSession& session, ImageBytes input, ImageEncoding& output,
+                                  const vision::ImageSizing& sizing = {}) {
+    return session.encode_image(input.data, input.bytes, sizing, output.rows, output.n_rows, output.grid);
 }
 
 /// The declined-pair path. `finish` runs after each successful image, before the next starts, preserving writes, cache

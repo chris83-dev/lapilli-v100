@@ -497,7 +497,8 @@ void gdn_recurrence_v70(float* state, float* history, const float* qkv, const fl
                         const float* z, const float* gamma, float eps, void* work, float* y, uint16_t* y16, int64_t T, void* stream,
                         GdnGate act, float* yn, int v_heads) {
     if (T <= 0) return;
-    if (v_heads == 32) run<32>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, y, y16, T, (cudaStream_t) stream, act, yn);
+    if (v_heads == 16) run<16>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, y, y16, T, (cudaStream_t) stream, act, yn);
+    else if (v_heads == 32) run<32>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, y, y16, T, (cudaStream_t) stream, act, yn);
     else run<48>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, y, y16, T, (cudaStream_t) stream, act, yn);
 }
 

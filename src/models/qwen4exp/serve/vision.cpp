@@ -616,20 +616,29 @@ Result prepare_image(const uint8_t* data, size_t bytes, const basalt::vision::Ge
         return {Status::Error, err};
     basalt::vision::over_white(img, alpha);
     out.size = cache_image_size(img.w, img.h, geo, cache_limit);
-    std::vector<float> planar;
-    basalt::vision::normalize_planar(basalt::vision::to_canvas(img, out.size), planar);
-    basalt::vision::patchify(planar, out.size, geo, out.patches);
+    basalt::vision::patchify(basalt::vision::to_canvas(img, out.size), geo, out.patches);
     out.grid = {out.size.w / (geo.patch * geo.merge), out.size.h / (geo.patch * geo.merge), out.size.w, out.size.h};
     return {};
 }
 
 }  // namespace
 
-Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) {
+Result Session::encode_image(const uint8_t* data, size_t bytes, const basalt::vision::ImageSizing& sizing,
+                             std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) {
     if (!e_.o.vision_in_engine) return {Status::NotImplemented, "qwen4exp: started without --vision"};
     PreparedImage image;
     const auto geo = image_geometry(vision_geometry(), e_.vis_max_tokens);
-    if (Result r = prepare_image(data, bytes, geo, image, e_.vis_cache_limit); !r.ok()) return r;
+    if (sizing.standard()) {
+        if (Result r = prepare_image(data, bytes, geo, image, e_.vis_cache_limit); !r.ok()) return r;
+    } else {
+        basalt::vision::Image canvas;
+        std::string err;
+        if (!basalt::vision::read_canvas(data, bytes, image_geometry(geo, e_.vis_cache_limit), sizing, canvas, err))
+            return {Status::Error, err};
+        image.size = {canvas.w, canvas.h};
+        basalt::vision::patchify(canvas, geo, image.patches);
+        image.grid = {canvas.w / (geo.patch * geo.merge), canvas.h / (geo.patch * geo.merge), canvas.w, canvas.h};
+    }
     if (Result r = encode_patches(image.patches, image.size.w, image.size.h, rows); !r.ok()) return r;
     n_rows = (int) (rows.size() / (size_t) e_.g.n_embd);
     grid = image.grid;

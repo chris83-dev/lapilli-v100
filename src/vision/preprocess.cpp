@@ -2,14 +2,17 @@
 #include "basalt/vision/preprocess.hpp"
 
 #include "basalt/platform/compiler.hpp"
+#include "cpu_pool.hpp"
 #include "preprocess_internal.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <thread>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -95,10 +98,27 @@ void over_white(Image& img, const std::vector<uint8_t>& alpha) {
         }
 }
 
-Size fit_size(int w, int h, const Geometry& g) {
+bool take_sizing(std::string_view word, ImageSizing& s) {
+    if (word == "resize=0") {
+        s.resize = false;
+        return true;
+    }
+    const bool lo = word.starts_with("min_pixels=");
+    if (!lo && !word.starts_with("max_pixels=")) return false;
+    word.remove_prefix(11);
+    int64_t n = 0;
+    const auto [end, ec] = std::from_chars(word.data(), word.data() + word.size(), n);
+    if (ec != std::errc() || end != word.data() + word.size() || n <= 0) return false;
+    (lo ? s.min_pixels : s.max_pixels) = n;
+    return true;
+}
+
+Size fit_size(int w, int h, const Geometry& g, const ImageSizing& s) {
     if (w <= 0 || h <= 0 || g.patch <= 0 || g.merge <= 0 || g.max_tokens <= 0) return {0, 0};
     const int64_t f = (int64_t) g.patch * g.merge;
-    const int64_t min_px = (int64_t) std::max(0, g.min_tokens) * f * f, max_px = (int64_t) g.max_tokens * f * f;
+    int64_t max_px = (int64_t) g.max_tokens * f * f;
+    if (s.max_pixels > 0) max_px = std::clamp(s.max_pixels, f * f, max_px);
+    const int64_t min_px = std::min(s.min_pixels > 0 ? s.min_pixels : (int64_t) std::max(0, g.min_tokens) * f * f, max_px);
     // the reference smart_resize's arithmetic: doubles, and Python round() (nearbyint rounds half to even in the
     // default rounding mode)
     auto round_f = [f](double x) { return (int64_t) std::nearbyint(x / (double) f) * f; };
@@ -116,13 +136,13 @@ Size fit_size(int w, int h, const Geometry& g) {
     }
     hb = std::max(f, hb);
     wb = std::max(f, wb);
-    // Clamping one axis up to `f` (or extreme aspect ratios) can push the product past max_tokens; shrink until it fits.
-    while ((hb / f) * (wb / f) > g.max_tokens) {
+    // Clamping one axis up to `f` (or extreme aspect ratios) can push the product past max_px; shrink until it fits.
+    while (hb * wb > max_px) {
         if (hb == f && wb == f) break;
         if (hb == f) {
-            wb = std::max(f, (int64_t) g.max_tokens * f);
+            wb = max_px / (f * f) * f;
         } else if (wb == f) {
-            hb = std::max(f, (int64_t) g.max_tokens * f);
+            hb = max_px / (f * f) * f;
         } else {
             const double beta = std::sqrt((double) hb * (double) wb / (double) max_px);
             const int64_t h2 = std::max(f, floor_f((double) hb / beta));
@@ -271,11 +291,14 @@ void resample_x(const uint8_t* src, uint8_t* dst, int iw, int ih, int ow, const 
     detail::resample_x_scalar(src, dst, iw, ih, ow, t);
 }
 
-void resample_y(const uint8_t* src, uint8_t* dst, int iw, int oh, const Taps& t) {
-#if defined(BASALT_ARCH_X86)
-    if (use_avx2()) { detail::resample_y_avx2(src, dst, iw, oh, t); return; }
-#endif
-    detail::resample_y_scalar(src, dst, iw, oh, t);
+// fn(begin, end) over the rows [0, n) on up to 8 threads of the vision pool; `work` is a row's cost in elements, and each
+// thread gets enough to repay its wake-up. The rows are independent, so the result is the same on any count.
+template <class F>
+void over_rows(int n, size_t work, const F& fn) {
+    constexpr size_t kGrain = 1u << 20;
+    const size_t hw = std::max(1u, std::thread::hardware_concurrency());
+    const int threads = (int) std::clamp<size_t>((size_t) n * work / kGrain, 1, std::min<size_t>(8, hw));
+    vision_parallel_for(n, threads, fn);
 }
 
 void resample_y_row_ring(const uint8_t* ring, int ring_cap, int start_slot, int cnt,
@@ -307,26 +330,39 @@ Image resample(const Image& s, int ow, int oh, const std::function<Taps(int in, 
         const int ring_cap = std::min(s.h, (ty.max_count + 15) & ~7);
         const size_t src_row = (size_t) s.w * 3;
         const size_t mid_row = (size_t) ow * 3;
-        auto ring = std::make_unique_for_overwrite<uint8_t[]>((size_t) ring_cap * mid_row);
-        int produced = 0;
-        for (int y = 0; y < oh; ++y) {
-            const int need = ty.start[y] + ty.count[y];
-            while (produced < need) {
-                const int batch = std::min(8, s.h - produced);
-                const int slot = produced % ring_cap;
-                resample_x(s.rgb.data() + (size_t) produced * src_row,
-                           ring.get() + (size_t) slot * mid_row, s.w, batch, ow, tx);
-                produced += batch;
+        // an output row costs its share of the horizontal pass and its own vertical taps
+        const size_t work = mid_row * ((size_t) tx.ksize * s.h / oh + ty.ksize);
+        over_rows(oh, work, [&](int y0, int y1) {
+            auto ring = std::make_unique_for_overwrite<uint8_t[]>((size_t) ring_cap * mid_row);
+            int produced = ty.start[y0] & ~7;   // on a batch boundary, so a batch never wraps the ring
+            for (int y = y0; y < y1; ++y) {
+                const int need = ty.start[y] + ty.count[y];
+                while (produced < need) {
+                    const int batch = std::min(8, s.h - produced);
+                    const int slot = produced % ring_cap;
+                    resample_x(s.rgb.data() + (size_t) produced * src_row,
+                               ring.get() + (size_t) slot * mid_row, s.w, batch, ow, tx);
+                    produced += batch;
+                }
+                resample_y_row_ring(ring.get(), ring_cap, ty.start[y] % ring_cap, ty.count[y],
+                                    &ty.w[(size_t) y * ty.ksize], d.rgb.data() + (size_t) y * mid_row, mid_row);
             }
-            resample_y_row_ring(ring.get(), ring_cap, ty.start[y] % ring_cap, ty.count[y],
-                                &ty.w[(size_t) y * ty.ksize], d.rgb.data() + (size_t) y * mid_row, mid_row);
-        }
+        });
     } else if (hx) {
+        const auto tx = taps(s.w, ow);
         d.rgb.resize((size_t) ow * s.h * 3);
-        resample_x(s.rgb.data(), d.rgb.data(), s.w, s.h, ow, taps(s.w, ow));
+        over_rows(s.h, (size_t) ow * tx.ksize * 3, [&](int y0, int y1) {
+            resample_x(s.rgb.data() + (size_t) y0 * s.w * 3, d.rgb.data() + (size_t) y0 * ow * 3, s.w, y1 - y0, ow, tx);
+        });
     } else if (hy) {
-        d.rgb.resize((size_t) s.w * oh * 3);
-        resample_y(s.rgb.data(), d.rgb.data(), s.w, oh, taps(s.h, oh));
+        const auto ty = taps(s.h, oh);
+        const size_t row = (size_t) s.w * 3;
+        d.rgb.resize(row * oh);
+        over_rows(oh, row * ty.ksize, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y)
+                resample_y_row_ring(s.rgb.data() + (size_t) ty.start[y] * row, ty.count[y], 0, ty.count[y],
+                                    &ty.w[(size_t) y * ty.ksize], d.rgb.data() + (size_t) y * row, row);
+        });
     } else {
         d.rgb = s.rgb;
     }
@@ -337,28 +373,62 @@ Image resize_bicubic_to(const Image& src, int w, int h) { return resample(src, w
 
 Image to_canvas(const Image& src, Size target) { return resize_bicubic_to(src, target.w, target.h); }
 
-void normalize_planar(const Image& c, std::vector<float>& out) {
-    const size_t n = (size_t) c.w * c.h;
-    out.resize(n * 3);
-    for (size_t i = 0; i < n; ++i)
-        for (int ch = 0; ch < 3; ++ch) out[ch * n + i] = ((float) c.rgb[i * 3 + ch] - 127.5f) / 127.5f;
+bool read_canvas(const uint8_t* data, size_t len, const Geometry& g, const ImageSizing& s, Image& canvas, std::string& err) {
+    Image img;
+    std::vector<uint8_t> alpha;
+    if (!decode_image(data, len, img, err, kMaxImagePixels, &alpha)) return false;
+    over_white(img, alpha);
+    if (s.resize) {
+        canvas = to_canvas(img, fit_size(img.w, img.h, g, s));
+        return true;
+    }
+    const Size to = padded_canvas(img.w, img.h, g);
+    const int f = g.patch * g.merge;
+    const int64_t tokens = (int64_t) (to.w / f) * (to.h / f);
+    if (tokens > g.max_tokens) {
+        err = "the image is " + std::to_string(img.w) + "x" + std::to_string(img.h) + " pixels, " + std::to_string(tokens) +
+              " image tokens without resizing; the limit is " + std::to_string(g.max_tokens);
+        return false;
+    }
+    if (to == Size{img.w, img.h}) {
+        canvas = std::move(img);
+        return true;
+    }
+    canvas.w = to.w;
+    canvas.h = to.h;
+    canvas.rgb.resize((size_t) to.w * to.h * 3);
+    const size_t row = (size_t) to.w * 3, have = (size_t) img.w * 3;
+    for (int y = 0; y < to.h; ++y) {
+        uint8_t* d = canvas.rgb.data() + (size_t) y * row;
+        if (y >= img.h) {
+            std::memcpy(d, d - row, row);
+            continue;
+        }
+        std::memcpy(d, img.rgb.data() + (size_t) y * have, have);
+        for (size_t x = have; x < row; ++x) d[x] = d[x - 3];
+    }
+    return true;
 }
 
-void patchify(const std::vector<float>& planar, Size canvas, const Geometry& g, std::vector<float>& out) {
+void patchify(const Image& canvas, const Geometry& g, std::vector<float>& out) {
     const int P = g.patch, gx = canvas.w / P, gy = canvas.h / P, m = g.merge;
-    const size_t plane = (size_t) canvas.w * canvas.h, row = (size_t) 3 * P * P;
+    const size_t row = (size_t) 3 * P * P;
     out.resize((size_t) gx * gy * row);
-    size_t n = 0;
-    for (int yb = 0; yb < gy; yb += m)
-        for (int xb = 0; xb < gx; xb += m)
-            for (int dy = 0; dy < m; ++dy)
-                for (int dx = 0; dx < m; ++dx, ++n) {
-                    float* d = &out[n * row];
-                    for (int c = 0; c < 3; ++c)
-                        for (int ky = 0; ky < P; ++ky)
-                            std::copy_n(&planar[c * plane + (size_t) ((yb + dy) * P + ky) * canvas.w + (xb + dx) * P], P,
-                                        d + ((size_t) c * P + ky) * P);
-                }
+    const size_t band = (size_t) (gx / m) * m * m;   // patches of one row of merged blocks
+    over_rows(gy / m, row * band, [&](int b0, int b1) {
+        size_t n = (size_t) b0 * band;
+        for (int yb = b0 * m; yb < b1 * m; yb += m)
+            for (int xb = 0; xb < gx; xb += m)
+                for (int dy = 0; dy < m; ++dy)
+                    for (int dx = 0; dx < m; ++dx, ++n) {
+                        float* d = &out[n * row];
+                        for (int ky = 0; ky < P; ++ky) {
+                            const uint8_t* s = &canvas.rgb[((size_t) ((yb + dy) * P + ky) * canvas.w + (xb + dx) * P) * 3];
+                            for (int c = 0; c < 3; ++c)
+                                for (int kx = 0; kx < P; ++kx) d[((size_t) c * P + ky) * P + kx] = ((float) s[kx * 3 + c] - 127.5f) / 127.5f;
+                        }
+                    }
+    });
 }
 
 Size padded_canvas(int w, int h, const Geometry& g) {

@@ -397,7 +397,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         std::string word;
         in >> word;
         std::vector<std::string> words;
-        constexpr const char* usage = "expected: ENC <image> <out> ...";
+        std::vector<basalt::vision::ImageSizing> sizings;   // one per pair
+        constexpr const char* usage = "expected: ENC <image> <out> [min_pixels=N] [max_pixels=N] [resize=0] ...";
         for (;;) {
             in >> std::ws;
             if (in.eof()) break;
@@ -406,6 +407,10 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             if (next != std::char_traits<char>::eof() && !std::isspace(static_cast<unsigned char>(next))) {
                 fail = usage;
                 break;
+            }
+            if (words.size() % 2 == 0) {
+                if (!sizings.empty() && basalt::vision::take_sizing(word, sizings.back())) continue;
+                sizings.emplace_back();
             }
             words.push_back(word);
         }
@@ -451,15 +456,18 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         };
         for (size_t i = 0; i + 1 < words.size() && fail.empty();) {
             if (stopped || (stopped = enc_stop.load())) break;
+            const auto& sizing = sizings[i / 2];
+            if (!sizing.standard() && !session().reads_patches()) { fail = "this model takes no min_pixels, max_pixels or do_resize"; break; }
             basalt::core::progress_beat();
             std::vector<uint8_t> first_bytes;
             if (!read_image(i, first_bytes)) { fail = "cannot read the image " + words[i]; break; }
-            if (i + 3 < words.size() && session().batches_images()) {
+            if (i + 3 < words.size() && sizing.standard() && session().batches_images()) {
                 // A picture is read ahead while the output before it does not exist yet, so its file cannot be that output.
                 std::vector<std::vector<uint8_t>> files;
                 files.push_back(std::move(first_bytes));
                 std::error_code ec;
                 for (size_t j = i + 2; j + 1 < words.size() && files.size() < kImagesAhead; j += 2) {
+                    if (!sizings[j / 2].standard()) break;
                     const std::string& out = words[j - 1];
                     if (std::filesystem::exists(std::filesystem::path{std::u8string(out.begin(), out.end())}, ec) || ec) break;
                     const std::string& in = words[j];
@@ -487,7 +495,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             const auto te = Clock::now();
             basalt::model::ImageEncoding first;
             // An output reused as the next input must be written before that input is read.
-            if (i + 3 < words.size() && session().pairs_images() && independent_image_input(words[i + 1], words[i + 2])) {
+            if (i + 3 < words.size() && sizing.standard() && sizings[i / 2 + 1].standard() &&
+                session().pairs_images() && independent_image_input(words[i + 1], words[i + 2])) {
                 std::vector<uint8_t> second_bytes;
                 if (!read_image(i + 2, second_bytes)) {
                     // No pair was offered. Preserve stock serial side effects for the valid first image before reporting
@@ -521,7 +530,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 i += 4;
             } else {
                 const basalt::model::Result er = basalt::model::encode_image_serial(
-                    session(), {first_bytes.data(), first_bytes.size()}, first);
+                    session(), {first_bytes.data(), first_bytes.size()}, first, sizing);
                 if (!er.ok()) { fail = er.message.empty() ? "image encoding failed" : er.message; break; }
                 finish_image(i, std::move(first), te);
                 i += 2;

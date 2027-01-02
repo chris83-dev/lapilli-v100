@@ -122,4 +122,7 @@ if(BUILD_TESTING)
   add_executable(pool_encoder_parity ${VISION_ROOT}/tests/vision/pool_encoder_parity.cpp)
   target_link_libraries(pool_encoder_parity PRIVATE vision_cuda)
   target_include_directories(pool_encoder_parity PRIVATE ${VISION_ROOT}/src/vision)
+  # time of one image encode, step by step, on a model file
+  add_executable(vision_encode_bench ${VISION_ROOT}/tests/vision/encode_bench.cpp)
+  target_link_libraries(vision_encode_bench PRIVATE vision_cuda)
 endif()

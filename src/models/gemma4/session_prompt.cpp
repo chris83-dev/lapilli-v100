@@ -109,7 +109,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 
 // ---- [vision] images (vision.hpp, vision_encoder.hpp): a picture's rows stand in for its <|image|> tokens' embeddings,
 // read as one prompt chunk whose window layers attend both ways among them.
-model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+model::Result Session::encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing&, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "gemma4: started without --vision"};
     std::string err;

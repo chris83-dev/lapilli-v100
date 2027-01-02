@@ -1,6 +1,6 @@
 // tests/kernels/gdn_prompt_v70_parity.cpp - (Lapilli, V100) a prompt chunk's gated delta net on a V100 (gdn_prompt_v70.cu) against the same
 // mathematics token by token in double precision on the CPU: the output before and after the closing norm and the state, for a head of
-// each kind, 48 and 32 value heads, chunks of 1 to 1,281 tokens and chunks cut in two or more at odd places; the convolution's history
+// each kind, 48, 32 and 16 value heads, chunks of 1 to 1,281 tokens and chunks cut in two or more at odd places; the convolution's history
 // bitwise; nothing read past the rows (they are NaN there) nor written past a buffer; and the chunk's time.
 // Exit 77 without a GPU or on a card that does not run these kernels, 1 on a difference.
 #include "basalt/kernels/gdn_prompt.hpp"
@@ -143,7 +143,11 @@ int main() {
     const std::vector<std::vector<int>> cases = {{1}, {3}, {15}, {16}, {17}, {300}, {1281}, {1, 1, 1, 14}, {151, 149}, {2, 1279},
                                                 {4099}};   // past the 2,048 tokens upstream's kernels take at a time: the work buffer holds them all here
     int fails = 0;
-    for (const int HV : {48, 32}) {
+    if (!k::gdn_prompt_supported(S, HK, 16, 4) || k::gdn_prompt_supported(S, 8, 16, 4)) {
+        std::fprintf(stderr, "V100 GDN geometry support is incorrect\n");
+        ++fails;
+    }
+    for (const int HV : {48, 32, 16}) {
         for (const std::vector<int>& parts : cases) {
             size_t T = 0, widest = 0;
             for (const int n : parts) T += n, widest = std::max<size_t>(widest, n);
@@ -168,7 +172,7 @@ int main() {
             const std::vector<float> yh = y.get(), ynh = yn.get(), sh = st.get(), hh = hist.get();
             const std::vector<uint16_t> y16h = y16.get();
             double worst = 0;
-            for (const int head : {0, 5, HK + 5, HV - 1}) {
+            for (const int head : {0, 5, (HK + 5) % HV, HV - 1}) {
                 const Head r = reference(in, head);
                 worst = std::max({worst, apart(yh, (size_t) head * S, VD, r.y), apart(ynh, (size_t) head * S, VD, r.yn), apart(sh, (size_t) head * S, VD, r.state)});
             }

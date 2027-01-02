@@ -158,7 +158,7 @@ class Fixture:
         (d / "generation_config.json").write_text(json.dumps({"top_k": 20, "top_p": 0.95, "temperature": 0.6}))
         (d / "README.md").write_text("---\nlicense: apache-2.0\nbase_model:\n- Qwen/Qwen3.8-27B\n---\n# card\n")
         (d / "preprocessor_config.json").write_text(json.dumps(
-            {"image_mean": [0.5, 0.5, 0.5], "image_std": [0.25, 0.25, 0.25]}))
+            {"image_mean": [0.5, 0.5, 0.5], "image_std": [0.25, 0.25, 0.25], "size": {"longest_edge": 16777216}}))
         vocab = {t: i for i, t in enumerate(TOKENS[:12])}
         (d / "tokenizer.json").write_text(json.dumps({
             "model": {"type": "BPE", "vocab": vocab, "merges": [["a", "b"], ["c", "d"]]},
@@ -494,6 +494,7 @@ class Qwen35Test(unittest.TestCase):
         self.assertEqual(md["clip.vision.embedding_length"], VH)
         self.assertEqual(md["clip.vision.projection_dim"], VOUT)
         self.assertEqual(md["clip.vision.spatial_merge_size"], 2)
+        self.assertNotIn("clip.vision.image_max_pixels", md)
         self.assertEqual(md["clip.vision.image_mean"], [0.5, 0.5, 0.5])
         want = {"v.patch_embd.weight": ([16, 16, 3, VH], "F32"), "v.patch_embd.weight.1": ([16, 16, 3, VH], "F32"),
                 "v.patch_embd.bias": ([VH], "F32"), "v.position_embd.weight": ([VH, NPOS], "F32"),
@@ -523,6 +524,14 @@ class Qwen35Test(unittest.TestCase):
         u = np.frombuffer(self.p.mm_raw("mm.2.weight"), "<u2").astype(np.uint32) << 16
         np.testing.assert_array_equal(u.view(np.float32).reshape(VOUT, 4 * VH), v[V + "merger.linear_fc2.weight"])
         np.testing.assert_array_equal(np.frombuffer(self.p.mm_raw("v.post_ln.weight"), "<f4"), v[V + "merger.norm.weight"])
+
+    def test_plain_vision_processor_limit_is_stored(self):
+        ck = C.Checkpoint(Path(self.tmp.name) / "ck")
+        ck.t = {k: v for k, v in ck.t.items() if v[2] not in ("U8", "F8_E4M3")}
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "mmproj.gguf"
+            Q.mmproj(ck, out, "Tiny")
+            self.assertEqual(GGUFFile(str(out)).metadata["clip.vision.image_max_pixels"], 16777216)
 
     # ---- the image processor's settings
     def test_image_settings_in_processor_config(self):

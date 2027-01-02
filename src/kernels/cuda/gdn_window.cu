@@ -60,7 +60,7 @@ __global__ void __launch_bounds__(128) rec_norm_dense_kernel(const DecRecArgs a,
 }
 }  // namespace
 
-bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 3072 || n_embd == 5120; }
+bool dec_gdn_rec_supported(int n_embd) { return n_embd == 1024 || n_embd == 2048 || n_embd == 2560 || n_embd == 3072 || n_embd == 5120; }
 
 bool dec_gdn_clusters() {
     static int known[64] = {};   // per card: 0 not read yet, 1 yes, -1 no

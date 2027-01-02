@@ -298,7 +298,7 @@ public:
     /// places, and a row's bits would tell whether other slots were writing.
     int prefill_window_min_rows() const override;
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
-    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+    model::Result encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing&, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;

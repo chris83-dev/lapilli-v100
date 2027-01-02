@@ -473,7 +473,7 @@ class EngineControl:
         `OK <n> <nx> <ny> <ms>` line per image. Caller holds the service FIFO; with batch slots the control lines are
         taken here too (a decoding slot pauses for the encode). ValueError carries the engine's refusal. (Lapilli) Once
         `cancel` is set the engine stops before the next image: the lines of those it has read are returned."""
-        fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in jobs)
+        fields = " ".join(" ".join((_enc_path(img), _enc_path(out), *words)) for img, out, *words in jobs)
         return self._encode(("ENCM " if register else "ENC ") + fields, len(jobs), "image", timeout, cancel)
 
     def encode_video(self, video, out, words: str = "", timeout: float | None = None, *, cancel=None) -> str:

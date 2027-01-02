@@ -73,7 +73,7 @@ void* current_context() {
 }
 
 namespace {
-constexpr int H = 16;   // heads, every tower
+// (a tower's head count is Impl::H)
 
 constexpr size_t kAlign = 256;
 // the product library's scratch: a fixed size, so the algorithm choice never depends on where the arena sits
@@ -100,7 +100,8 @@ struct CudaEncoder::Impl {
     int layers = 0, proj = 0, nmax = 0;
     float eps = 1e-6f;
     // the tower's width, MLP width, head width and its padded row in q, k and v, and the values of a patch row
-    int E = 1152, F = 4304, D = 72, DP = 80, PV = 768;
+    int E = 1152, F = 4304, D = 72, DP = 80, PV = 768, H = 16;
+    bool fp16_products = false;   // the 12-head tower uses FP16 products
     // A SigLIP2-derived tower (projector hy_v4_flash): one patch tap, an edge x edge position table resampled per grid, no rotation,
     // an RMS norm then a 2x2 merge product with an erf GELU, and a newline row after each merged row
     bool hy4 = false;
@@ -208,7 +209,8 @@ struct CudaEncoder::Impl {
         if (!source.image || !source.image_owner || source.wbytes == 0) { e = "the source encoder has no staged weights"; return false; }
         if (image || stream || arena) { e = "the destination encoder is already initialized"; return false; }
         layers = source.layers; proj = source.proj; eps = source.eps;
-        E = source.E; F = source.F; D = source.D; DP = source.DP; PV = source.PV;
+        E = source.E; F = source.F; D = source.D; DP = source.DP; PV = source.PV; H = source.H;
+        fp16_products = source.fp16_products;
         hy4 = source.hy4; edge = source.edge; cls = source.cls; patch = source.patch; norm = source.norm;
         pool = source.pool; o_layers = source.o_layers; layer_bytes = source.layer_bytes;
         K = source.K; tables = source.tables; theta = source.theta; o_stdb = source.o_stdb; o_stds = source.o_stds;
@@ -256,10 +258,12 @@ struct CudaEncoder::Impl {
                 reuse ? 0 : up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4), kBlasWorkspace};
     }
 
-    // Y[M][N] = X[M][K] . W[N][K]^T
-    bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
+    // Y[M][N] = X[M][K] . W[N][K]^T; the 12-head tower converts the scratch buffer X to fp16 in place
+    bool gemm_bf16(__nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
         const float one = 1.f, zero = 0.f;
-        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
+        if (fp16_products) launch_bf16_to_f16(X, (size_t) M * K, stream);
+        const cudaDataType_t type = fp16_products ? CUDA_R_16F : CUDA_R_16BF;
+        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, type, K, X, type, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         return true;
     }
@@ -466,8 +470,8 @@ struct CudaEncoder::Impl {
         CK(cudaMemcpyAsync(in, patches.data(), patches.size() * 4, cudaMemcpyHostToDevice, stream));
         if (!gemm_f32(in, pair ? wpatch2 : wpatch, x, n, E, pair ? 1536 : 768)) return false;
         if (hy4) launch_embed_finish_interp(x, bpatch, pos, n, gx, gy, edge, stream);
-        else launch_embed_finish(x, bpatch, pos, n, gx, gy, stream);
-        if (!hy4) launch_rope_table(rope, n, gx, stream);
+        else launch_embed_finish(x, bpatch, pos, n, gx, gy, stream, E);
+        if (!hy4) launch_rope_table(rope, n, gx, stream, D / 2);
         if (!host_tap("embed", x, (size_t) n * E, false)) return false;
         const float scale_log2 = (1.0f / sqrtf((float) D)) * 1.4426950408889634f;
         auto issue = [&](int l) {
@@ -489,8 +493,8 @@ struct CudaEncoder::Impl {
             launch_layernorm(x, y.ln1w, y.ln1b, act, n, E, eps, stream);
             if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
             if (hy4) launch_qkv_plain(g, y.bqkv, qh, kh, vh, n, stream);
-            else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, stream);
-            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
+            else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, stream, E);
+            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream, H);
             if (!gemm_bf16(act, y.wo, g, n, E, E)) return false;
             launch_bias_residual(x, g, y.bo, n, E, stream);
             if (!host_tap("ffn_inp." + std::to_string(l), x, (size_t) n * E, false)) return false;

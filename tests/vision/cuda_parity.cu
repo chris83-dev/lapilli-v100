@@ -2,6 +2,7 @@
 // whole CUDA encoder against the CPU encoder on an image.
 //
 //   vision_cuda_parity kernels
+//   vision_cuda_parity attention12
 //   vision_cuda_parity encoder <mmproj.gguf> <image>
 //   vision_cuda_parity video <model.basalt | mmproj.gguf> <clip>
 //
@@ -21,6 +22,7 @@
 #include <iterator>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <cublas_v2.h>
@@ -172,6 +174,82 @@ void test_attention() {
                         flops / (ms * 1e-3) / 1e12, Dh);
             cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dout);
         }
+    }
+}
+
+void test_attention_ovis() {
+    constexpr int heads = 12, dim = 64, width = heads * dim;
+    const float scale_log2 = (1.0f / std::sqrt((float) dim)) * 1.4426950408889634f;
+    std::printf("attention (Ovis 12 x 64, two query fragments per warp)\n");
+    for (int n : {1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257, 1000}) {
+        const size_t count = (size_t) heads * n * dim;
+        const auto r = randn(3 * count, n == 129 ? 3.f : 1.5f);
+        std::vector<__half> q(count), k = q, v = q;
+        for (size_t i = 0; i < count; ++i) {
+            q[i] = to_half(r[i]); k[i] = to_half(r[count + i]); v[i] = to_half(r[2 * count + i]);
+        }
+        __half *dq = dev_empty<__half>(count), *dk = dev_empty<__half>(count), *dv = dev_empty<__half>(count);
+        CHECK(cudaMemcpy(dq, q.data(), count * sizeof(__half), cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(dk, k.data(), count * sizeof(__half), cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(dv, v.data(), count * sizeof(__half), cudaMemcpyHostToDevice));
+        __nv_bfloat16* out = dev_empty<__nv_bfloat16>((size_t) n * width);
+        launch_attention(dq, dk, dv, out, n, 0, n, dim, scale_log2, 0, heads);
+        CHECK(cudaDeviceSynchronize());
+        const auto full = host(out, (size_t) n * width);
+        bool same = true;
+        auto check_range = [&](int a, int b) {
+            const size_t count = (size_t) (b - a) * width;
+            __nv_bfloat16* range_out;
+            CHECK(cudaMalloc(&range_out, count * sizeof(__nv_bfloat16)));
+            CHECK(cudaMemset(range_out, 0xff, count * sizeof(__nv_bfloat16)));
+            launch_attention(dq, dk, dv, range_out, n, a, b, dim, scale_log2, 0, heads);
+            CHECK(cudaDeviceSynchronize());
+            const auto part = host(range_out, count);
+            same = (std::memcmp(&full[(size_t) a * width], part.data(),
+                                count * sizeof(__nv_bfloat16)) == 0) && same;
+            cudaFree(range_out);
+        };
+        if (n > 1) {
+            for (const auto range : {std::pair{1, n}, std::pair{n - 1, n},
+                                     std::pair{n / 3, n - n / 4}})
+                check_range(range.first, range.second);
+        }
+        if (n == 257) {
+            check_range(37, 44);
+            check_range(37, 104);
+            for (int len : {127, 128, 129}) check_range(37, 37 + len);
+        }
+        std::vector<double> got, ref;
+        const int rows = std::min(n, 8);
+        for (int ri = 0; ri < rows; ++ri) {
+            const int t = rows == 1 ? 0 : (int) ((int64_t) ri * (n - 1) / (rows - 1));
+            for (int h = 0; h < heads; ++h) {
+                std::vector<double> scores(n);
+                double mx = -1e300;
+                for (int u = 0; u < n; ++u) {
+                    double s = 0;
+                    for (int d = 0; d < dim; ++d)
+                        s += (double) __half2float(q[((size_t) h * n + t) * dim + d]) *
+                             __half2float(k[((size_t) h * n + u) * dim + d]);
+                    scores[u] = s / std::sqrt((double) dim);
+                    mx = std::max(mx, scores[u]);
+                }
+                double sum = 0;
+                for (double& x : scores) { x = std::exp(x - mx); sum += x; }
+                for (int d = 0; d < dim; ++d) {
+                    double acc = 0;
+                    for (int u = 0; u < n; ++u)
+                        acc += scores[u] * __half2float(v[((size_t) h * n + u) * dim + d]);
+                    ref.push_back(acc / sum);
+                    got.push_back(__bfloat162float(full[(size_t) t * width + h * dim + d]));
+                }
+            }
+        }
+        char name[80];
+        std::snprintf(name, sizeof name, "12-head n=%d%s", n, same ? "" : " (bitwise mismatch)");
+        verdict(name, rel_l2(got, ref), 4e-3);
+        if (!same) ++g_fail;
+        cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(out);
     }
 }
 
@@ -339,9 +417,8 @@ int run_encoder(const char* mmproj, const char* image) {
     if (!decode_image(bytes.data(), bytes.size(), img, err)) { std::printf("%s\n", err.c_str()); return 2; }
     const Geometry geo;
     const Size sz = fit_size(img.w, img.h, geo);
-    std::vector<float> planar, patches;
-    normalize_planar(to_canvas(img, sz), planar);
-    patchify(planar, sz, geo, patches);
+    std::vector<float> patches;
+    patchify(to_canvas(img, sz), geo, patches);
     const int tokens = sz.w / 32 * (sz.h / 32);
     std::printf("encoder: %dx%d -> %d tokens\n", img.w, img.h, tokens);
     CpuEncoder cpu;
@@ -499,12 +576,15 @@ int main(int argc, char** argv) {
         test_embed_rope_qkv();
         test_elementwise();
         test_attention();
+        test_attention_ovis();
+    } else if (argc >= 2 && !std::strcmp(argv[1], "attention12")) {
+        test_attention_ovis();
     } else if (argc >= 4 && !std::strcmp(argv[1], "encoder")) {
         if (run_encoder(argv[2], argv[3]) != 0) return 2;
     } else if (argc >= 4 && !std::strcmp(argv[1], "video")) {
         if (run_video(argv[2], argv[3]) != 0) return 2;
     } else {
-        std::fprintf(stderr, "usage: vision_cuda_parity kernels | encoder <mmproj.gguf> <image> | video <model.basalt | mmproj.gguf> <clip>\n");
+        std::fprintf(stderr, "usage: vision_cuda_parity kernels | attention12 | encoder <mmproj.gguf> <image> | video <model.basalt | mmproj.gguf> <clip>\n");
         return 2;
     }
     std::printf(g_fail ? "FAILED (%d)\n" : "all passed\n", g_fail);

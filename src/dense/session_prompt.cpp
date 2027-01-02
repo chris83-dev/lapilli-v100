@@ -1,5 +1,6 @@
 // src/dense/session_prompt.cpp - a dense session's prompt: its chunks, an image's encoding and its rows.
 #include "session_internal.hpp"
+#include "basalt/vision/mmproj.hpp"
 
 namespace basalt::dense {
 
@@ -71,18 +72,21 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
     return {};
 }
 
-Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+Result Session::encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing& sizing, std::vector<float>& rows, int& n_rows,
+                             model::ImageGrid& grid) {
     if (!m_.encoder) return {Status::NotImplemented, m_.o.arch + ": started without --vision"};
-    vision::Image img;
-    std::vector<uint8_t> alpha;
+    const core::OnDevice on(m_.dev);
+    vision::Geometry geo;
+    if (m_.mmproj->hp().max_pixels) {
+        const int unit = geo.patch * geo.merge;
+        geo.max_tokens = m_.mmproj->hp().max_pixels / (unit * unit);
+    }
+    vision::Image canvas;
     std::string err;
-    if (!vision::decode_image(data, bytes, img, err, vision::kMaxImagePixels, &alpha)) return fail(err);
-    vision::over_white(img, alpha);
-    const vision::Geometry geo;
-    const vision::Size sz = vision::fit_size(img.w, img.h, geo);
-    std::vector<float> planar, patches;
-    vision::normalize_planar(vision::to_canvas(img, sz), planar);
-    vision::patchify(planar, sz, geo, patches);
+    if (!vision::read_canvas(data, bytes, geo, sizing, canvas, err)) return fail(err);
+    const vision::Size sz{canvas.w, canvas.h};
+    std::vector<float> patches;
+    vision::patchify(canvas, geo, patches);
     if (Result r = encode_patches(patches, sz.w, sz.h, rows); !r.ok()) return r;
     n_rows = (int) (rows.size() / (size_t) g_.n_embd);
     grid = {sz.w / (geo.patch * geo.merge), sz.h / (geo.patch * geo.merge), sz.w, sz.h};

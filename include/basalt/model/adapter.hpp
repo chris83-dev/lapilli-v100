@@ -54,6 +54,9 @@ namespace basalt::lora {
 struct Model;
 struct Fitted;
 }
+namespace basalt::vision {
+struct ImageSizing;
+}
 
 namespace basalt::model {
 
@@ -676,7 +679,8 @@ public:
     virtual std::string take_vram_line();
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block), and its grid of
     /// merged tokens when the model places rows by it (else {0, 0}). Rows with no vision support leave the default.
-    virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid);
+    virtual Result encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing& sizing,
+                                std::vector<float>& rows, int& n_rows, ImageGrid& grid);
     /// Two independent pictures from one request. Implementations may encode them concurrently, but must leave `first`
     /// and `second` in request order. NotImplemented means neither picture was started and the caller may encode serially.
     virtual Result encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,

@@ -21,7 +21,7 @@ public:
     Result decode_window(const DecodeRequest&) override { return {}; }
     Result prefill_chunk(const PrefillRequest&) override { return {}; }
     bool pairs_images() const override { return pair_capable; }
-    Result encode_image(const uint8_t* data, size_t, std::vector<float>& rows, int& n, ImageGrid&) override {
+    Result encode_image(const uint8_t* data, size_t, const basalt::vision::ImageSizing&, std::vector<float>& rows, int& n, ImageGrid&) override {
         singles.push_back(*data);
         if (throw_single) throw std::bad_alloc();
         if (*data == 9) return {Status::Error, "single failed"};

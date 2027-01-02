@@ -106,7 +106,7 @@ model::Result Session::read_windows(const model::PrefillRequest& r, int t0, int 
 
 // ---- [vision] images (vision.hpp, vision_encoder.hpp): a picture's rows stand in for its pad tokens' embeddings, taken
 // as they are (no embedding norm); the history holds the pad token at their positions.
-model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+model::Result Session::encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing&, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
     if (m_.wedged()) return wedged();
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "inkling2: started without --vision"};

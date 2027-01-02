@@ -567,6 +567,24 @@ the expert copies it lends while a picture is encoded. Muse Glimmer 1.5 30B read
 weights stay in page-locked RAM, and a request's pictures take the prompt path's buffers and the room it keeps free beside its caches. Which
 images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.
 
+### Image size
+
+With Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B and [OvisOCR](models/ovisocr.md) an image is scaled to whole 32-pixel cells within the model's own limits, one image token per cell, and a request may choose the size. Another model refuses these options:
+
+| Option | What it does |
+| --- | --- |
+| `max_pixels` | Scales a larger image down to this area. The model's own maximum still holds. |
+| `min_pixels` | Scales a smaller image up to this area. |
+| `do_resize: false` | No scaling: every pixel is read as sent. The right and bottom edges are repeated up to a whole cell; an image past the model's maximum is refused. |
+
+They go on the image part in every API, or in `image_url`. vLLM's `mm_processor_kwargs` (top level or `images_kwargs`, and `size` with `shortest_edge` and `longest_edge`) sets them for every image whose part has none of its own. `detail` is ignored.
+
+```json
+{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}, "max_pixels": 2000000}
+```
+
+Scaling is antialiased bicubic, bit for bit Pillow's, as the models' own processors do it.
+
 ## Video
 
 With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B, Qwen3.6-35B-A3B and Muse Glimmer 1.5 30B read video (DeepSeek,
